@@ -3068,6 +3068,21 @@ uint32_t KYTY_SYSV_ABI AgcDcbAcquireMemGetSize() {
 	return 8u * 4u;
 }
 
+int KYTY_SYSV_ABI AgcAcquireMemSetEngine(uint32_t* cmd, uint8_t engine) {
+	PRINT_NAME();
+
+	AgcTrace("\t cmd    = 0x%016" PRIx64 "\n"
+	         "\t engine = 0x%02" PRIx8 "\n",
+	         reinterpret_cast<uint64_t>(cmd), engine);
+
+	if (cmd == nullptr || ((cmd[0] >> 8u) & 0xffu) != Pm4::IT_ACQUIRE_MEM) {
+		return GRAPHICS5_ERROR_INVALID_PACKET;
+	}
+
+	cmd[1] = (cmd[1] & 0x7fffffffu) | (static_cast<uint32_t>(engine & 1u) << 31u);
+	return OK;
+}
+
 uint32_t* KYTY_SYSV_ABI AgcAcbAcquireMem(CommandBuffer* buf, uint32_t gcr_cntl,
                                          const volatile void* base, uint64_t size_bytes,
                                          uint32_t poll_cycles) {

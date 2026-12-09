@@ -1536,19 +1536,6 @@ std::unique_ptr<MetalComputePipeline> MetalComputePipeline::Compile(
 				fnv ^= ch;
 				fnv *= 1099511628211ull;
 			}
-			if (!cache_hit && pso != nil) {
-				std::error_code ec;
-				std::filesystem::create_directories("_TargetDump", ec);
-				char fname[128];
-				std::snprintf(fname, sizeof(fname), "_TargetDump/cs_miss_%zu_%016llx.metal",
-				              shader.msl_source.size() / 1024u,
-				              static_cast<unsigned long long>(fnv));
-				std::ofstream dump_out(fname, std::ios::binary);
-				if (dump_out) {
-					dump_out.write(shader.msl_source.data(),
-					               static_cast<std::streamsize>(shader.msl_source.size()));
-				}
-			}
 			std::fprintf(stderr,
 			             "MetalComputeSlow: msl_kb=%zu fnv=0x%016llx lib_ms=%.0f pso_ms=%.0f hit=%d air=%d ok=%d specs=%zu entry=%.*s\n",
 			             shader.msl_source.size() / 1024u, static_cast<unsigned long long>(fnv),

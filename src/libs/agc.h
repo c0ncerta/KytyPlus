@@ -202,6 +202,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbAcquireMem(CommandBuffer* buf, uint8_t engine, uin
                                          uint32_t gcr_cntl, const volatile void* base,
                                          uint64_t size_bytes, uint32_t poll_cycles);
 uint32_t KYTY_SYSV_ABI  AgcDcbAcquireMemGetSize();
+int KYTY_SYSV_ABI       AgcAcquireMemSetEngine(uint32_t* cmd, uint8_t engine);
 uint64_t KYTY_SYSV_ABI AgcDcbAtomicMemGetSize();
 uint64_t KYTY_SYSV_ABI AgcAcbEventWriteGetSize();
 uint64_t KYTY_SYSV_ABI AgcDcbStallCommandBufferParserGetSize();

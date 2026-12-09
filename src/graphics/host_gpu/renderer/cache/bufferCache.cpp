@@ -673,6 +673,53 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
 
+bool BufferCache::TryReadLiveCachedBytes(uint64_t vaddr, uint64_t size, void* dst) const {
+	if (vaddr == 0 || size == 0 || dst == nullptr) {
+		return false;
+	}
+	const uint64_t clamped = LibKernel::Memory::TryClampRangeSize(vaddr, size);
+	if (clamped == 0) {
+		return false;
+	}
+	if (!LibKernel::Memory::TryReadBacking(vaddr, dst, clamped)) {
+		return false;
+	}
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		const uint64_t end = vaddr + clamped;
+		auto           it  = m_buffers.lower_bound(vaddr);
+		if (it != m_buffers.begin()) {
+			const auto prev = std::prev(it);
+			if (const auto* prev_buf = m_slot_buffers.try_get(prev->second);
+			    prev_buf != nullptr && !prev_buf->is_deleted &&
+			    prev->first + prev_buf->Size() > vaddr) {
+				it = prev;
+			}
+		}
+		for (; it != m_buffers.end() && it->first < end; ++it) {
+			const uint64_t buf_addr = it->first;
+			const auto*    buffer   = m_slot_buffers.try_get(it->second);
+			if (buffer == nullptr || buffer->is_deleted) {
+				continue;
+			}
+			auto* mbuf = ToMetalBuffer(buffer->Handle());
+			if (mbuf == nullptr || mbuf->Mapped() == nullptr) {
+				continue;
+			}
+			const uint64_t buf_size    = std::min<uint64_t>(buffer->Size(), mbuf->Size());
+			const uint64_t overlap_beg = std::max(vaddr, buf_addr);
+			const uint64_t overlap_end = std::min(end, buf_addr + buf_size);
+			if (overlap_end > overlap_beg) {
+				std::memcpy(static_cast<uint8_t*>(dst) + (overlap_beg - vaddr),
+				            mbuf->Mapped() + (overlap_beg - buf_addr),
+				            static_cast<size_t>(overlap_end - overlap_beg));
+			}
+		}
+	}
+#endif
+	return true;
+}
+
 void BufferCache::RunGarbageCollector() {
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {

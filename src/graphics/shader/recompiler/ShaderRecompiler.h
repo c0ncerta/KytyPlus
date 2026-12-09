@@ -27,6 +27,9 @@ struct CompileOptions {
 	bool                        split_per_vertex_inputs    = false;
 	bool                        scalar_graphics_subgroups  = false;
 	bool                        emulate_int64_atomics      = false;
+	bool                        disable_const_prop         = false;
+	bool                        disable_promote_vector_bank = false;
+	bool                        disable_readlane_elim      = false;
 	const char*                 dump_label                 = nullptr;
 	std::span<const uint32_t>   user_data;
 	std::span<const uint32_t>   back_code;

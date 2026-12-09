@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/diag/computeCapture.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/presentation/performanceHud.h"
@@ -371,16 +372,10 @@ struct PipelineCache::ProgramCache {
 	                               ShaderRecompiler::TranslateResult            translated,
 	                               ShaderRecompiler::IR::ResourceSpecialization specialization,
 	                               uint32_t push_data_start_dword,
-	                               std::span<const uint32_t> function_code) {
+	                               std::span<const uint32_t> function_code,
+	                               [[maybe_unused]] std::span<const uint32_t> primary_code) {
 		auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 		                                               specialization, push_data_start_dword);
-		const auto is_bvh_target = [](uint64_t h) {
-			return h == 0x3aa85d196974952bull || h == 0x54813e27cf34564eull ||
-			       h == 0xfcdd557e81359f51ull || h == 0x10d7c1e7d9a669bfull ||
-			       h == 0xbc7a37f699f4d39aull || h == 0x771958961402a3c6ull ||
-			       h == 0x2dcc92b43a944219ull;
-		};
-		const bool target_dump = is_bvh_target(options.shader_hash);
 		if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, result.spirv,
 		                         options.maintenance8_enabled)) {
 			DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
@@ -388,64 +383,6 @@ struct PipelineCache::ProgramCache {
 			     options.shader_hash);
 		}
 		DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
-		if (target_dump) {
-			const auto dir = std::filesystem::path("_TargetDump");
-			Common::File::CreateDirectories(dir);
-			auto write_text = [&](const char* ext, std::string_view text) {
-				Common::File f(dir / fmt::format("{:016x}.{}", options.shader_hash, ext));
-				if (!f.IsInvalid()) f.Write(text.data(), text.size());
-			};
-			write_text("isa", result.decoded_dump);
-			write_text("ir", result.ir_dump);
-			{
-				std::string plan_txt;
-				const auto& p = result.program;
-				plan_txt += fmt::format("stage={} wave={} ud_base={} ud_cnt={} srt_complete={} srt_reads={}\n",
-				                        static_cast<uint32_t>(p.stage), p.wave_size, p.user_data_base,
-				                        p.user_data_count, p.srt_plan_complete ? 1 : 0, p.srt_reads.size());
-				auto fmt_val = [&](auto&& self, ShaderRecompiler::IR::Value v, int depth) -> std::string {
-					v = v.Resolve();
-					if (v.IsImmediate()) {
-						return v.GetType() == ShaderRecompiler::IR::Type::U32
-						           ? fmt::format("0x{:x}", v.U32())
-						           : fmt::format("imm");
-					}
-					if (v.GetType() == ShaderRecompiler::IR::Type::ScalarReg) {
-						return fmt::format("s{}", ShaderRecompiler::IR::RegIndex(v.ScalarRegister()));
-					}
-					const auto* inst = v.TryInstruction();
-					if (inst == nullptr) return "?";
-					if (depth >= 4) return std::string(ShaderRecompiler::IR::ValueOpcodeName(inst->GetOpcode()));
-					std::string s = fmt::format("{}(", ShaderRecompiler::IR::ValueOpcodeName(inst->GetOpcode()));
-					for (size_t a = 0; a < inst->NumArgs(); ++a) {
-						if (a) s += ",";
-						s += self(self, inst->Arg(a), depth + 1);
-					}
-					s += ")";
-					return s;
-				};
-				for (size_t i = 0; i < p.srt_reads.size(); ++i) {
-					plan_txt += fmt::format("  srt[{}]: off={} val={}\n", i, p.srt_reads[i].flat_offset,
-					                        fmt_val(fmt_val, p.srt_reads[i].value, 0));
-				}
-				for (size_t i = 0; i < p.info.buffers.size(); ++i) {
-					const auto& b = p.info.buffers[i];
-					plan_txt += fmt::format("  buf_info[{}]: source={} desc_idx={} R={} W={} live={} stride={} root={} ind_cnt={}\n",
-					                        i, b.source, b.descriptor_index, b.read ? 1 : 0, b.written ? 1 : 0,
-					                        b.live ? 1 : 0, b.packed_stride, b.indirect_root, b.indirect_resources.size());
-					if (b.source < p.descriptor_sources.size()) {
-						const auto& ds = p.descriptor_sources[b.source];
-						plan_txt += fmt::format("    ds[{}]: dw=[{}, {}, {}, {}]\n", b.source,
-						                        fmt_val(fmt_val, ds.dwords[0], 0), fmt_val(fmt_val, ds.dwords[1], 0),
-						                        fmt_val(fmt_val, ds.dwords[2], 0), fmt_val(fmt_val, ds.dwords[3], 0));
-					}
-				}
-				plan_txt += fmt::format("  descriptor_sources={}\n", p.descriptor_sources.size());
-				write_text("plan", plan_txt);
-			}
-			Common::File spv_f(dir / fmt::format("{:016x}.spv", options.shader_hash));
-			if (!spv_f.IsInvalid()) spv_f.Write(result.spirv.data(), result.spirv.size() * sizeof(uint32_t));
-		}
 
 #if defined(__APPLE__)
 		if (graphics.use_metal) {
@@ -453,21 +390,37 @@ struct PipelineCache::ProgramCache {
 			data->spirv  = std::move(result.spirv);
 			ShaderProgram prog {.id = ++next_shader_id, .module = nullptr, .metal_data = data};
 			data->flat_alias_locations_mask = CollectMetalFlatAliasLocationMask(data->spirv);
-			if (data->flat_alias_locations_mask == 0 || target_dump) {
+			if (data->flat_alias_locations_mask == 0) {
+				(void)GetOrTranslateMetalShader(prog, false, false);
+			}
+			if (ShaderDiag::ComputeCaptureEnabled() && options.stage == ShaderType::Compute) {
 				const auto& translated_msl = GetOrTranslateMetalShader(prog, false, false);
-				if (target_dump) {
-					const auto dir = std::filesystem::path("_TargetDump");
-					Common::File::CreateDirectories(dir);
-					Common::File f(dir / fmt::format("{:016x}.metal", options.shader_hash));
-					if (!f.IsInvalid()) {
-						f.Write(translated_msl.msl_source.data(), translated_msl.msl_source.size());
-					}
-					LOGF("[target-dump] id=%llu hash=0x%016llx spv_words=%zu msl_bytes=%zu ok=%d err=%s\n",
-					     static_cast<unsigned long long>(prog.id),
-					     static_cast<unsigned long long>(options.shader_hash),
-					     data->spirv.size(), translated_msl.msl_source.size(),
-					     translated_msl.ok ? 1 : 0, translated_msl.error.c_str());
-				}
+				ShaderDiag::CompiledShaderCaptureArtifact artifact;
+				artifact.shader_id                 = prog.id;
+				artifact.shader_hash               = options.shader_hash;
+				artifact.wave_size                 = result.program.wave_size;
+				artifact.host_subgroup_size        = options.input_info.compute != nullptr
+				                                         ? options.input_info.compute->host_subgroup_size
+				                                         : 32u;
+				artifact.lds_size_dwords           = options.input_info.compute != nullptr
+				                                         ? options.input_info.compute->lds_size_dwords
+				                                         : 0u;
+				artifact.scratch_size_dwords       = result.program.scratch_dwords;
+				artifact.user_data_base            = result.program.user_data_base;
+				artifact.emulate_int64_atomics     = options.emulate_int64_atomics;
+				artifact.scalar_graphics_subgroups = options.scalar_graphics_subgroups;
+				artifact.code.reserve(primary_code.size() + function_code.size());
+				artifact.code.insert(artifact.code.end(), primary_code.begin(), primary_code.end());
+				artifact.code.insert(artifact.code.end(), function_code.begin(), function_code.end());
+				artifact.back_code.assign(options.back_code.begin(), options.back_code.end());
+				artifact.spirv                = data->spirv;
+				artifact.msl_source           = translated_msl.msl_source;
+				artifact.msl_entry_point      = translated_msl.entry_point;
+				artifact.argument_buffer_slot = translated_msl.argument_buffer_slot;
+				artifact.push_constant_slot   = translated_msl.push_constant_slot;
+				artifact.buffer_size_arg_id   = translated_msl.buffer_size_arg_id;
+				artifact.buffer_size_count    = translated_msl.buffer_size_count;
+				ShaderDiag::RegisterCompiledComputeArtifact(std::move(artifact));
 			}
 			return {
 			    .function_code  = {function_code.begin(), function_code.end()},
@@ -564,14 +517,7 @@ struct PipelineCache::ProgramCache {
 		options.shader_hash          = params.hash;
 		options.user_data   = user_data;
 		options.back_code      = params.back_code;
-		options.dump_ir     = Config::GetShaderLogDirection() != Config::LogDirection::Silent ||
-		                      params.hash == 0x3aa85d196974952bull ||
-		                      params.hash == 0x54813e27cf34564eull ||
-		                      params.hash == 0xfcdd557e81359f51ull ||
-		                      params.hash == 0x10d7c1e7d9a669bfull ||
-		                      params.hash == 0xbc7a37f699f4d39aull ||
-		                      params.hash == 0x771958961402a3c6ull ||
-		                      params.hash == 0x2dcc92b43a944219ull;
+		options.dump_ir     = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 		options.early_dump  = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 		options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 		options.dump_label  = label;
@@ -620,7 +566,7 @@ struct PipelineCache::ProgramCache {
 		}
 		entry->second.permutations.push_back(CompilePermutation(
 		    stage_name, options, std::move(translated), entry->second.specialization, push_data_cursor,
-		    entry->second.FunctionCode()));
+		    entry->second.FunctionCode(), params.code));
 		g_shader_permutations.fetch_add(1, std::memory_order_relaxed);
 		const auto& permutation = entry->second.permutations.back();
 		input_info.stage = {.program = &permutation.program, .resources = &entry->second.resources};

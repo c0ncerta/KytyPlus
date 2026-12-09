@@ -948,18 +948,25 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
 	     static_cast<uint64_t>(ir.blocks.size()), phase_ms());
 	IR::RewriteToSsa(ir.blocks);
-	const auto simplify = [&ir] {
-		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+	const auto simplify = [&ir, &options] {
+		if (!options.disable_const_prop) {
+			IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		}
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
 	};
 	simplify();
-	IR::PromoteVectorBankToSsa(ir);
+	if (!options.disable_promote_vector_bank) {
+		IR::PromoteVectorBankToSsa(ir);
+	}
 	simplify();
-	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
-	if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
-		LOGF("%s read-lane elimination: reads=%" PRIu32 " reductions=%" PRIu32 "\n",
-		     GetDumpLabel(options), read_lane_stats.rewritten_reads, read_lane_stats.rewritten_reductions);
+	if (!options.disable_readlane_elim) {
+		const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
+		if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
+			LOGF("%s read-lane elimination: reads=%" PRIu32 " reductions=%" PRIu32 "\n",
+			     GetDumpLabel(options), read_lane_stats.rewritten_reads,
+			     read_lane_stats.rewritten_reductions);
+		}
 	}
 	// Cleanup also exposes profitable folds by removing dead predicate consumers.
 	simplify();
@@ -976,21 +983,6 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		if (options.early_dump) {
 			LOGF("%s native IR before resource tracking:\n%s", GetDumpLabel(options),
 			     MakeIrDump(cfg_dump, ir).c_str());
-		}
-	}
-	if (options.shader_hash == 0x95478c6c2e43c364ull ||
-	    options.shader_hash == 0x87bd2a707c9f50ceull) {
-		std::error_code ec;
-		std::filesystem::create_directories("_TargetDump", ec);
-		{
-			std::ofstream isa_out(fmt::format("_TargetDump/{:016x}.isa", options.shader_hash),
-			                      std::ios::binary);
-			isa_out << Decoder::ProgramToString(decoded);
-		}
-		{
-			std::ofstream ir_out(fmt::format("_TargetDump/{:016x}.ir", options.shader_hash),
-			                     std::ios::binary);
-			ir_out << MakeIrDump(cfg_dump.empty() ? CFG::GraphToString(cfg) : cfg_dump, ir);
 		}
 	}
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
