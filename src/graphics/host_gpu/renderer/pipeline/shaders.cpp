@@ -279,15 +279,19 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		                               patched_ps_spirv)) {
 			dispatch_group_t group = dispatch_group_create();
 			dispatch_queue_t q     = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-			const auto*      ps_spv_ptr = &patched_ps_spirv;
-			const uint64_t   ps_id      = pixel_program.id;
-			auto*            fs_out     = &pipeline.metal_fs_override;
+			const auto*      ps_spv_ptr   = &patched_ps_spirv;
+			const uint64_t   ps_id        = pixel_program.id;
+			const auto&      ps_cache_dir = pixel_program.metal_data->msl_cache_dir;
+			const auto&      vs_cache_dir = vertex_program.metal_data != nullptr
+			                                    ? vertex_program.metal_data->msl_cache_dir
+			                                    : std::filesystem::path {};
+			auto*            fs_out       = &pipeline.metal_fs_override;
 			dispatch_group_async(group, q, ^{
-				*fs_out = TranslateMetalAbiVariant(*ps_spv_ptr, false, false, ps_id);
+				*fs_out = TranslateMetalAbiVariant(*ps_spv_ptr, false, false, ps_id, ps_cache_dir);
 			});
 			pipeline.metal_vs_override = TranslateMetalAbiVariant(
 			    patched_vs_spirv, pipeline.metal_flip_vert_y, static_params.negative_one_to_one,
-			    vertex_program.id);
+			    vertex_program.id, vs_cache_dir);
 			dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 			vs_abi_ptr = &*pipeline.metal_vs_override;
 			fs_abi_ptr = &*pipeline.metal_fs_override;
@@ -296,7 +300,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			    ps_active && pixel_program.metal_data != nullptr &&
 			    pixel_program.id != vertex_program.id &&
 			    pixel_program.metal_data != vertex_program.metal_data &&
-			    !pixel_program.metal_data->variants[0].has_value();
+			    !HasTranslatedMetalShaderVariant(pixel_program, false, false);
 			if (parallel_ps) {
 				dispatch_group_t group = dispatch_group_create();
 				dispatch_queue_t q     = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);

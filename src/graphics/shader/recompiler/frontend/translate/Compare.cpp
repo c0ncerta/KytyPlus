@@ -72,11 +72,11 @@ void Translator::EmitFloatCompare(const Decoder::Instruction& inst, IR::ValueOpc
 }
 
 void Translator::EmitFloatOrderedCompare(const Decoder::Instruction& inst, bool ordered, bool cmpx,
-                                         bool is64) {
+                                         bool is64, bool half) {
 	const auto type      = is64 ? IR::Type::F64 : IR::Type::F32;
 	const auto is_nan_op = is64 ? IR::ValueOpcode::FPIsNan64 : IR::ValueOpcode::FPIsNan32;
-	const auto lhs       = ReadOperand(inst.src0, type);
-	const auto rhs       = ReadOperand(inst.src1, type);
+	const auto lhs = half ? IR::Value(ReadF16AsF32(inst.src0)) : ReadOperand(inst.src0, type);
+	const auto rhs = half ? IR::Value(ReadF16AsF32(inst.src1)) : ReadOperand(inst.src1, type);
 	const auto unordered = ir.LogicalOr(IR::U1(ir.Emit(is_nan_op, {lhs})),
 	                                    IR::U1(ir.Emit(is_nan_op, {rhs})));
 	EmitCompareResult(inst, ordered ? ir.LogicalNot(unordered) : unordered, false, cmpx);

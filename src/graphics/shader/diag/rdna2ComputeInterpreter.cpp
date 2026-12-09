@@ -152,10 +152,10 @@ inline uint64_t ApplyDoubleSourceModifiersBits(const Operand& src, uint64_t bits
 
 inline bool HasUnsupportedOperandFlags(const Operand& op, bool allow_abs_neg,
                                        bool allow_clamp_omod, bool allow_sdwa_src,
-                                       bool allow_sdwa_dst, bool is_dst,
+                                       bool allow_sdwa_dst, bool allow_op_sel, bool is_dst,
                                        std::string& out_err, uint32_t pc,
                                        Opcode opcode) noexcept {
-	if (op.dpp || op.dpp8 || op.op_sel || op.op_sel_hi || op.negate_hi) {
+	if (op.dpp || op.dpp8 || (!allow_op_sel && op.op_sel) || op.op_sel_hi || op.negate_hi) {
 		out_err = fmt::format("unsupported DPP/OP_SEL modifier on {} at pc 0x{:08x}",
 		                      magic_enum::enum_name(opcode), pc);
 		return true;
@@ -185,9 +185,10 @@ inline bool HasUnsupportedOperandFlags(const Operand& op, bool allow_abs_neg,
 
 bool CheckInstructionModifiers(const Instruction& inst, bool allow_src_abs_neg,
                                bool allow_dst_clamp_omod, std::string& out_err,
-                               bool allow_sdwa_src = false, bool allow_sdwa_dst = false) {
+                               bool allow_sdwa_src = false, bool allow_sdwa_dst = false,
+                               bool allow_op_sel = false) {
 	if (HasUnsupportedOperandFlags(inst.dst, false, allow_dst_clamp_omod, allow_sdwa_src,
-	                               allow_sdwa_dst, true, out_err, inst.pc, inst.opcode)) {
+	                               allow_sdwa_dst, false, true, out_err, inst.pc, inst.opcode)) {
 		if (out_err.empty()) {
 			out_err = fmt::format("unsupported dst modifier on {} at pc 0x{:08x}",
 			                      magic_enum::enum_name(inst.opcode), inst.pc);
@@ -196,7 +197,7 @@ bool CheckInstructionModifiers(const Instruction& inst, bool allow_src_abs_neg,
 	}
 	if (inst.dst2.kind != OperandKind::Unknown) {
 		std::string tmp_err;
-		if (HasUnsupportedOperandFlags(inst.dst2, false, false, false, false, true, tmp_err,
+		if (HasUnsupportedOperandFlags(inst.dst2, false, false, false, false, false, true, tmp_err,
 		                               inst.pc, inst.opcode)) {
 			out_err = tmp_err.empty()
 			              ? fmt::format("unsupported dst2 modifier on {} at pc 0x{:08x}",
@@ -209,7 +210,8 @@ bool CheckInstructionModifiers(const Instruction& inst, bool allow_src_abs_neg,
 	for (uint32_t i = 0; i < inst.src_count && i < 4u; ++i) {
 		std::string tmp_err;
 		if (HasUnsupportedOperandFlags(*srcs[i], allow_src_abs_neg, false, allow_sdwa_src,
-		                               allow_sdwa_dst, false, tmp_err, inst.pc, inst.opcode)) {
+		                               allow_sdwa_dst, allow_op_sel, false, tmp_err, inst.pc,
+		                               inst.opcode)) {
 			out_err = tmp_err.empty()
 			              ? fmt::format("unsupported src{} modifier on {} at pc 0x{:08x}", i,
 			                            magic_enum::enum_name(inst.opcode), inst.pc)
@@ -528,6 +530,76 @@ bool ReadLaneF32RawMod(const WaveState& w, const Operand& op, uint32_t lane, uin
 	return true;
 }
 
+float HalfBitsToFloat(uint16_t h) noexcept {
+	const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+	const uint32_t exp  = (h >> 10u) & 0x1fu;
+	const uint32_t mant = h & 0x03ffu;
+	if (exp == 0u) {
+		if (mant == 0u) {
+			return std::bit_cast<float>(sign);
+		}
+		const float f = std::ldexpf(static_cast<float>(mant), -24);
+		return sign != 0u ? -f : f;
+	}
+	if (exp == 0x1fu) {
+		if (mant == 0u) {
+			return std::bit_cast<float>(sign | 0x7f800000u);
+		}
+		const uint32_t f_mant = (mant << 13u) | 0x00400000u;
+		return std::bit_cast<float>(sign | 0x7f800000u | f_mant);
+	}
+	return std::bit_cast<float>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+bool ReadLane16Bits(const WaveState& w, const Operand& op, uint32_t lane, bool is_float16,
+                    uint16_t& out_bits, std::string& out_err) {
+	uint32_t raw = 0;
+	if (op.kind == OperandKind::Vgpr) {
+		if (op.reg >= kNumVgprs) {
+			out_err = fmt::format("VGPR v{} out of range at pc 0x{:08x}", op.reg, w.pc);
+			return false;
+		}
+		raw = w.vgpr[op.reg][lane];
+	} else if (op.kind == OperandKind::FloatInlineConstant) {
+		const uint32_t v = op.value;
+		raw              = (v == 0x3e22f983u)
+		                       ? 0x3118u
+		                       : (((v >> 16u) & 0x8000u) |
+                             ((((v >> 23u) & 0xffu) - 112u) << 10u));
+	} else if (!ReadScalarU32(w, op, raw, out_err)) {
+		return false;
+	}
+
+	uint32_t offset = op.op_sel ? 16u : 0u;
+	uint32_t width  = 16u;
+	if (op.sdwa_sel <= 3u) {
+		offset = op.sdwa_sel * 8u;
+		width  = 8u;
+	} else if (op.sdwa_sel == 4u || op.sdwa_sel == 5u) {
+		offset = op.sdwa_sel == 5u ? 16u : 0u;
+	} else if (op.sdwa_sel > 6u) {
+		out_err = fmt::format("invalid SDWA source selector {} at pc 0x{:08x}", op.sdwa_sel, w.pc);
+		return false;
+	}
+
+	const uint32_t mask      = (width == 8u) ? 0xffu : 0xffffu;
+	uint32_t       extracted = (raw >> offset) & mask;
+	if (width == 8u && op.sdwa_sext) {
+		const uint32_t shift = 32u - 8u;
+		extracted = static_cast<uint32_t>(static_cast<int32_t>(extracted << shift) >> shift) & 0xffffu;
+	}
+	if (is_float16) {
+		if (op.absolute) {
+			extracted &= 0x7fffu;
+		}
+		if (op.negate) {
+			extracted ^= 0x8000u;
+		}
+	}
+	out_bits = static_cast<uint16_t>(extracted & 0xffffu);
+	return true;
+}
+
 [[maybe_unused]] bool ReadLaneF64(const WaveState& w, const Operand& op, uint32_t lane,
                                   double& out_val, std::string& out_err) {
 	uint64_t bits = 0;
@@ -557,19 +629,54 @@ bool IsCmpxOpcode(Opcode op) noexcept {
 		case Opcode::V_CMPX_NLE_F32:
 		case Opcode::V_CMPX_NEQ_F32:
 		case Opcode::V_CMPX_NLT_F32:
+		case Opcode::V_CMPX_F_F32:
+		case Opcode::V_CMPX_TRU_F32:
 		case Opcode::V_CMPX_CLASS_F32:
+		case Opcode::V_CMPX_F_I32:
+		case Opcode::V_CMPX_T_I32:
 		case Opcode::V_CMPX_LT_I32:
 		case Opcode::V_CMPX_EQ_I32:
 		case Opcode::V_CMPX_LE_I32:
 		case Opcode::V_CMPX_GT_I32:
 		case Opcode::V_CMPX_NE_I32:
 		case Opcode::V_CMPX_GE_I32:
+		case Opcode::V_CMPX_F_U32:
+		case Opcode::V_CMPX_T_U32:
 		case Opcode::V_CMPX_LT_U32:
 		case Opcode::V_CMPX_EQ_U32:
 		case Opcode::V_CMPX_LE_U32:
 		case Opcode::V_CMPX_GT_U32:
 		case Opcode::V_CMPX_NE_U32:
 		case Opcode::V_CMPX_GE_U32:
+		case Opcode::V_CMPX_LT_I16:
+		case Opcode::V_CMPX_EQ_I16:
+		case Opcode::V_CMPX_LE_I16:
+		case Opcode::V_CMPX_GT_I16:
+		case Opcode::V_CMPX_NE_I16:
+		case Opcode::V_CMPX_GE_I16:
+		case Opcode::V_CMPX_LT_U16:
+		case Opcode::V_CMPX_EQ_U16:
+		case Opcode::V_CMPX_LE_U16:
+		case Opcode::V_CMPX_GT_U16:
+		case Opcode::V_CMPX_NE_U16:
+		case Opcode::V_CMPX_GE_U16:
+		case Opcode::V_CMPX_CLASS_F16:
+		case Opcode::V_CMPX_F_F16:
+		case Opcode::V_CMPX_LT_F16:
+		case Opcode::V_CMPX_EQ_F16:
+		case Opcode::V_CMPX_LE_F16:
+		case Opcode::V_CMPX_GT_F16:
+		case Opcode::V_CMPX_LG_F16:
+		case Opcode::V_CMPX_GE_F16:
+		case Opcode::V_CMPX_O_F16:
+		case Opcode::V_CMPX_U_F16:
+		case Opcode::V_CMPX_NGE_F16:
+		case Opcode::V_CMPX_NLG_F16:
+		case Opcode::V_CMPX_NGT_F16:
+		case Opcode::V_CMPX_NLE_F16:
+		case Opcode::V_CMPX_NEQ_F16:
+		case Opcode::V_CMPX_NLT_F16:
+		case Opcode::V_CMPX_TRU_F16:
 		case Opcode::V_CMPX_F_I64:
 		case Opcode::V_CMPX_LT_I64:
 		case Opcode::V_CMPX_EQ_I64:
@@ -2276,8 +2383,18 @@ bool StepWaveInstruction(WaveState& w, const std::vector<Instruction>& instructi
 		case Opcode::V_CMP_F_U32:
 		case Opcode::V_CMP_T_I32:
 		case Opcode::V_CMP_T_U32:
+		case Opcode::V_CMPX_F_I32:
+		case Opcode::V_CMPX_F_U32:
+		case Opcode::V_CMPX_T_I32:
+		case Opcode::V_CMPX_T_U32:
 		case Opcode::V_CMP_F_F32:
 		case Opcode::V_CMP_TRU_F32:
+		case Opcode::V_CMPX_F_F32:
+		case Opcode::V_CMPX_TRU_F32:
+		case Opcode::V_CMP_F_F16:
+		case Opcode::V_CMP_TRU_F16:
+		case Opcode::V_CMPX_F_F16:
+		case Opcode::V_CMPX_TRU_F16:
 		case Opcode::V_CMP_F_I64:
 		case Opcode::V_CMP_F_U64:
 		case Opcode::V_CMP_T_I64:
@@ -2286,18 +2403,22 @@ bool StepWaveInstruction(WaveState& w, const std::vector<Instruction>& instructi
 		case Opcode::V_CMPX_F_U64:
 		case Opcode::V_CMPX_T_I64:
 		case Opcode::V_CMPX_T_U64: {
-			if (!CheckInstructionModifiers(inst, false, false, out_err)) return false;
+			if (!CheckInstructionModifiers(inst, true, false, out_err, true, false, true)) {
+				return false;
+			}
 			const bool is_true = inst.opcode == Opcode::V_CMP_T_I32 ||
 			                     inst.opcode == Opcode::V_CMP_T_U32 ||
+			                     inst.opcode == Opcode::V_CMPX_T_I32 ||
+			                     inst.opcode == Opcode::V_CMPX_T_U32 ||
 			                     inst.opcode == Opcode::V_CMP_TRU_F32 ||
+			                     inst.opcode == Opcode::V_CMPX_TRU_F32 ||
+			                     inst.opcode == Opcode::V_CMP_TRU_F16 ||
+			                     inst.opcode == Opcode::V_CMPX_TRU_F16 ||
 			                     inst.opcode == Opcode::V_CMP_T_I64 ||
 			                     inst.opcode == Opcode::V_CMP_T_U64 ||
 			                     inst.opcode == Opcode::V_CMPX_T_I64 ||
 			                     inst.opcode == Opcode::V_CMPX_T_U64;
-			const bool cmpx = inst.opcode == Opcode::V_CMPX_F_I64 ||
-			                  inst.opcode == Opcode::V_CMPX_F_U64 ||
-			                  inst.opcode == Opcode::V_CMPX_T_I64 ||
-			                  inst.opcode == Opcode::V_CMPX_T_U64;
+			const bool cmpx = IsCmpxOpcode(inst.opcode);
 			const uint64_t mask = is_true ? active_exec : 0ull;
 			if (cmpx) {
 				set_exec_mask(mask);
@@ -2528,6 +2649,165 @@ bool StepWaveInstruction(WaveState& w, const std::vector<Instruction>& instructi
 					case Opcode::V_CMPX_NEQ_F32: r = unord || (a != b); break;
 					case Opcode::V_CMP_NLT_F32:
 					case Opcode::V_CMPX_NLT_F32: r = unord || (a >= b); break;
+					default: break;
+				}
+				if (r) mask |= (1ull << lane);
+			}
+			if (cmpx) {
+				set_exec_mask(mask);
+			} else {
+				if (!WriteScalarMask(w, inst.dst, mask, false, out_err)) return false;
+			}
+			break;
+		}
+
+		case Opcode::V_CMP_LT_I16:
+		case Opcode::V_CMP_EQ_I16:
+		case Opcode::V_CMP_LE_I16:
+		case Opcode::V_CMP_GT_I16:
+		case Opcode::V_CMP_NE_I16:
+		case Opcode::V_CMP_GE_I16:
+		case Opcode::V_CMPX_LT_I16:
+		case Opcode::V_CMPX_EQ_I16:
+		case Opcode::V_CMPX_LE_I16:
+		case Opcode::V_CMPX_GT_I16:
+		case Opcode::V_CMPX_NE_I16:
+		case Opcode::V_CMPX_GE_I16:
+		case Opcode::V_CMP_LT_U16:
+		case Opcode::V_CMP_EQ_U16:
+		case Opcode::V_CMP_LE_U16:
+		case Opcode::V_CMP_GT_U16:
+		case Opcode::V_CMP_NE_U16:
+		case Opcode::V_CMP_GE_U16:
+		case Opcode::V_CMPX_LT_U16:
+		case Opcode::V_CMPX_EQ_U16:
+		case Opcode::V_CMPX_LE_U16:
+		case Opcode::V_CMPX_GT_U16:
+		case Opcode::V_CMPX_NE_U16:
+		case Opcode::V_CMPX_GE_U16: {
+			if (!CheckInstructionModifiers(inst, false, false, out_err, true, false, true)) {
+				return false;
+			}
+			const bool cmpx = IsCmpxOpcode(inst.opcode);
+			uint64_t   mask = 0;
+			for (uint32_t lane = 0; lane < w.wave_size; ++lane) {
+				if (((active_exec >> lane) & 1ull) == 0ull) continue;
+				uint16_t a = 0, b = 0;
+				if (!ReadLane16Bits(w, inst.src0, lane, false, a, out_err) ||
+				    !ReadLane16Bits(w, inst.src1, lane, false, b, out_err))
+					return false;
+				const int16_t ia = static_cast<int16_t>(a);
+				const int16_t ib = static_cast<int16_t>(b);
+				bool          r  = false;
+				switch (inst.opcode) {
+					case Opcode::V_CMP_EQ_I16:
+					case Opcode::V_CMP_EQ_U16:
+					case Opcode::V_CMPX_EQ_I16:
+					case Opcode::V_CMPX_EQ_U16: r = (a == b); break;
+					case Opcode::V_CMP_NE_I16:
+					case Opcode::V_CMP_NE_U16:
+					case Opcode::V_CMPX_NE_I16:
+					case Opcode::V_CMPX_NE_U16: r = (a != b); break;
+					case Opcode::V_CMP_LT_I16:
+					case Opcode::V_CMPX_LT_I16: r = (ia < ib); break;
+					case Opcode::V_CMP_LE_I16:
+					case Opcode::V_CMPX_LE_I16: r = (ia <= ib); break;
+					case Opcode::V_CMP_GT_I16:
+					case Opcode::V_CMPX_GT_I16: r = (ia > ib); break;
+					case Opcode::V_CMP_GE_I16:
+					case Opcode::V_CMPX_GE_I16: r = (ia >= ib); break;
+					case Opcode::V_CMP_LT_U16:
+					case Opcode::V_CMPX_LT_U16: r = (a < b); break;
+					case Opcode::V_CMP_LE_U16:
+					case Opcode::V_CMPX_LE_U16: r = (a <= b); break;
+					case Opcode::V_CMP_GT_U16:
+					case Opcode::V_CMPX_GT_U16: r = (a > b); break;
+					case Opcode::V_CMP_GE_U16:
+					case Opcode::V_CMPX_GE_U16: r = (a >= b); break;
+					default: break;
+				}
+				if (r) mask |= (1ull << lane);
+			}
+			if (cmpx) {
+				set_exec_mask(mask);
+			} else {
+				if (!WriteScalarMask(w, inst.dst, mask, false, out_err)) return false;
+			}
+			break;
+		}
+
+		case Opcode::V_CMP_LT_F16:
+		case Opcode::V_CMP_EQ_F16:
+		case Opcode::V_CMP_LE_F16:
+		case Opcode::V_CMP_GT_F16:
+		case Opcode::V_CMP_LG_F16:
+		case Opcode::V_CMP_GE_F16:
+		case Opcode::V_CMP_O_F16:
+		case Opcode::V_CMP_U_F16:
+		case Opcode::V_CMP_NGE_F16:
+		case Opcode::V_CMP_NLG_F16:
+		case Opcode::V_CMP_NGT_F16:
+		case Opcode::V_CMP_NLE_F16:
+		case Opcode::V_CMP_NEQ_F16:
+		case Opcode::V_CMP_NLT_F16:
+		case Opcode::V_CMPX_LT_F16:
+		case Opcode::V_CMPX_EQ_F16:
+		case Opcode::V_CMPX_LE_F16:
+		case Opcode::V_CMPX_GT_F16:
+		case Opcode::V_CMPX_LG_F16:
+		case Opcode::V_CMPX_GE_F16:
+		case Opcode::V_CMPX_O_F16:
+		case Opcode::V_CMPX_U_F16:
+		case Opcode::V_CMPX_NGE_F16:
+		case Opcode::V_CMPX_NLG_F16:
+		case Opcode::V_CMPX_NGT_F16:
+		case Opcode::V_CMPX_NLE_F16:
+		case Opcode::V_CMPX_NEQ_F16:
+		case Opcode::V_CMPX_NLT_F16: {
+			if (!CheckInstructionModifiers(inst, true, false, out_err, true, false, true)) {
+				return false;
+			}
+			const bool cmpx = IsCmpxOpcode(inst.opcode);
+			uint64_t   mask = 0;
+			for (uint32_t lane = 0; lane < w.wave_size; ++lane) {
+				if (((active_exec >> lane) & 1ull) == 0ull) continue;
+				uint16_t ha = 0, hb = 0;
+				if (!ReadLane16Bits(w, inst.src0, lane, true, ha, out_err) ||
+				    !ReadLane16Bits(w, inst.src1, lane, true, hb, out_err))
+					return false;
+				const float a     = HalfBitsToFloat(ha);
+				const float b     = HalfBitsToFloat(hb);
+				const bool  unord = std::isnan(a) || std::isnan(b);
+				bool        r     = false;
+				switch (inst.opcode) {
+					case Opcode::V_CMP_LT_F16:
+					case Opcode::V_CMPX_LT_F16: r = !unord && (a < b); break;
+					case Opcode::V_CMP_EQ_F16:
+					case Opcode::V_CMPX_EQ_F16: r = !unord && (a == b); break;
+					case Opcode::V_CMP_LE_F16:
+					case Opcode::V_CMPX_LE_F16: r = !unord && (a <= b); break;
+					case Opcode::V_CMP_GT_F16:
+					case Opcode::V_CMPX_GT_F16: r = !unord && (a > b); break;
+					case Opcode::V_CMP_LG_F16:
+					case Opcode::V_CMPX_LG_F16: r = !unord && (a != b); break;
+					case Opcode::V_CMP_GE_F16:
+					case Opcode::V_CMPX_GE_F16: r = !unord && (a >= b); break;
+					case Opcode::V_CMP_O_F16:
+					case Opcode::V_CMPX_O_F16: r = !unord; break;
+					case Opcode::V_CMP_U_F16:
+					case Opcode::V_CMPX_U_F16: r = unord; break;
+					case Opcode::V_CMP_NGE_F16:
+					case Opcode::V_CMPX_NGE_F16: r = unord || (a < b); break;
+					case Opcode::V_CMP_NLG_F16:
+					case Opcode::V_CMPX_NLG_F16: r = unord || (a == b); break;
+					case Opcode::V_CMP_NGT_F16:
+					case Opcode::V_CMPX_NGT_F16: r = unord || (a <= b); break;
+					case Opcode::V_CMP_NLE_F16:
+					case Opcode::V_CMPX_NLE_F16: r = unord || (a > b); break;
+					case Opcode::V_CMP_NEQ_F16:
+					case Opcode::V_CMPX_NEQ_F16: r = unord || (a != b); break;
+					case Opcode::V_CMP_NLT_F16:
+					case Opcode::V_CMPX_NLT_F16: r = unord || (a >= b); break;
 					default: break;
 				}
 				if (r) mask |= (1ull << lane);

@@ -341,7 +341,8 @@ id<MTLFunction> CompileMtlFunction(id<MTLDevice> device, const MetalAbiTranslate
                                    std::span<const MetalSpecConstantValue> spec_values,
                                    std::string* out_error,
                                    const std::filesystem::path* air_cache_path = nullptr,
-                                   bool* out_air_hit = nullptr) {
+                                   bool* out_air_hit = nullptr,
+                                   bool safe_math = false) {
 	if (out_air_hit != nullptr) {
 		*out_air_hit = false;
 	}
@@ -349,7 +350,7 @@ id<MTLFunction> CompileMtlFunction(id<MTLDevice> device, const MetalAbiTranslate
 		SetError(out_error, shader.error.empty() ? "invalid translated Metal shader" : shader.error);
 		return nil;
 	}
-	if (air_cache_path != nullptr && !air_cache_path->empty()) {
+	if (!safe_math && air_cache_path != nullptr && !air_cache_path->empty()) {
 		if (id<MTLFunction> cached_fn = TryLoadCachedMtlFunction(device, *air_cache_path, shader)) {
 			if (out_air_hit != nullptr) {
 				*out_air_hit = true;
@@ -362,6 +363,17 @@ id<MTLFunction> CompileMtlFunction(id<MTLDevice> device, const MetalAbiTranslate
 	                                       encoding:NSUTF8StringEncoding];
 	MTLCompileOptions* opts     = [MTLCompileOptions new];
 	opts.languageVersion        = ResolveMtlLanguageVersion(shader);
+	if (safe_math) {
+		if (@available(macOS 15.0, *)) {
+			opts.mathMode                   = MTLMathModeSafe;
+			opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+		} else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+		}
+	}
 	NSError*       err      = nil;
 	id<MTLLibrary> lib      = [device newLibraryWithSource:src options:opts error:&err];
 	if (lib == nil) {
@@ -1470,7 +1482,7 @@ private:
 std::unique_ptr<MetalComputePipeline> MetalComputePipeline::Compile(
     void* mtl_device, const MetalAbiTranslatedShader& shader,
     std::span<const MetalSpecConstantValue> spec_values, std::string* out_error,
-    MetalPipelineBinaryArchive* binary_archive, bool* out_cache_hit) {
+    MetalPipelineBinaryArchive* binary_archive, bool* out_cache_hit, bool safe_math) {
 	if (out_cache_hit != nullptr) {
 		*out_cache_hit = false;
 	}
@@ -1483,15 +1495,15 @@ std::unique_ptr<MetalComputePipeline> MetalComputePipeline::Compile(
 		id<MTLDevice>         device       = (__bridge id<MTLDevice>)mtl_device;
 		std::string           air_filename;
 		std::filesystem::path air_path;
-		if (binary_archive != nullptr && binary_archive->m_impl != nullptr &&
+		if (!safe_math && binary_archive != nullptr && binary_archive->m_impl != nullptr &&
 		    binary_archive->m_impl->HasAirDirectory()) {
 			air_filename = ComputeShaderAirKey(shader, spec_values).Filename();
 			air_path     = binary_archive->m_impl->ResolveAirFilePath(air_filename);
 		}
 		bool            air_hit = false;
 		id<MTLFunction> fn      = CompileMtlFunction(
-            device, shader, spec_values, out_error, air_path.empty() ? nullptr : &air_path,
-            &air_hit);
+            device, shader, spec_values, out_error,
+            (safe_math || air_path.empty()) ? nullptr : &air_path, &air_hit, safe_math);
 		const double lib_ms =
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 		if (fn == nil) {
@@ -1502,7 +1514,18 @@ std::unique_ptr<MetalComputePipeline> MetalComputePipeline::Compile(
 		id<MTLComputePipelineState> pso       = nil;
 		bool                        cache_hit = false;
 		uint64_t                    add_seq   = 0;
-		if (@available(macOS 11.0, *)) {
+		if (safe_math) {
+			if (@available(macOS 11.0, *)) {
+				MTLComputePipelineDescriptor* cdesc = [MTLComputePipelineDescriptor new];
+				cdesc.computeFunction               = fn;
+				pso = [device newComputePipelineStateWithDescriptor:cdesc
+				                                            options:MTLPipelineOptionNone
+				                                         reflection:nil
+				                                              error:&err];
+			} else {
+				pso = [device newComputePipelineStateWithFunction:fn error:&err];
+			}
+		} else if (@available(macOS 11.0, *)) {
 			MTLComputePipelineDescriptor* cdesc = [MTLComputePipelineDescriptor new];
 			cdesc.computeFunction               = fn;
 			pso                                 = MetalPipelineBinaryArchive::Impl::CompilePipeline(
@@ -1523,11 +1546,12 @@ std::unique_ptr<MetalComputePipeline> MetalComputePipeline::Compile(
 		}
 		const double pso_ms =
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-		if (pso != nil && !air_hit && !air_filename.empty() && binary_archive != nullptr &&
-		    binary_archive->m_impl != nullptr) {
+		if (!safe_math && pso != nil && !air_hit && !air_filename.empty() &&
+		    binary_archive != nullptr && binary_archive->m_impl != nullptr) {
 			binary_archive->m_impl->EnqueueSaveAirCompute(fn, air_filename, cache_hit ? 0 : add_seq);
 		}
-		if (!cache_hit && pso != nil && binary_archive != nullptr && lib_ms + pso_ms >= 250.0) {
+		if (!safe_math && !cache_hit && pso != nil && binary_archive != nullptr &&
+		    lib_ms + pso_ms >= 250.0) {
 			binary_archive->RequestFlushSoon();
 		}
 		if (lib_ms + pso_ms >= 250.0) {
@@ -3028,6 +3052,9 @@ void MetalPipelineBinaryArchive::RemoveOnDiskArchives(const char* base_file_path
 	std::filesystem::path air_dir = base;
 	air_dir += ".air";
 	std::filesystem::remove_all(air_dir, ec);
+	std::filesystem::path msl_dir = base;
+	msl_dir += ".msl";
+	std::filesystem::remove_all(msl_dir, ec);
 	for (const auto& [idx, shard_path]: CollectShardFiles(base)) {
 		static_cast<void>(idx);
 		std::filesystem::remove(shard_path, ec);

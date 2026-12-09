@@ -26,6 +26,10 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMP_F_U32: EmitCompareConstant(inst, false, false, false); return;
 		case O::V_CMP_T_I32:
 		case O::V_CMP_T_U32: EmitCompareConstant(inst, true, false, false); return;
+		case O::V_CMPX_F_I32:
+		case O::V_CMPX_F_U32: EmitCompareConstant(inst, false, false, true); return;
+		case O::V_CMPX_T_I32:
+		case O::V_CMPX_T_U32: EmitCompareConstant(inst, true, false, true); return;
 		case O::V_CMP_EQ_U32:
 		case O::V_CMP_EQ_I32:
 			EmitIntegerCompare(inst, IR::ValueOpcode::IEqual32, IR::Type::U32, false, false);
@@ -205,6 +209,9 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMP_GE_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::UGreaterThanEqual32, false, false);
 			return;
+		case O::V_CMPX_GE_U16:
+			EmitInteger16Compare(inst, IR::ValueOpcode::UGreaterThanEqual32, false, true);
+			return;
 		case O::V_CMP_LT_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::ULessThan32, false, false);
 			return;
@@ -216,6 +223,9 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			return;
 		case O::V_CMP_LE_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::ULessThanEqual32, false, false);
+			return;
+		case O::V_CMPX_LE_U16:
+			EmitInteger16Compare(inst, IR::ValueOpcode::ULessThanEqual32, false, true);
 			return;
 		case O::V_CMP_GT_I16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::SGreaterThan32, true, false);
@@ -244,6 +254,8 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 
 		case O::V_CMP_F_F32: EmitCompareConstant(inst, false, false, false); return;
 		case O::V_CMP_TRU_F32: EmitCompareConstant(inst, true, false, false); return;
+		case O::V_CMPX_F_F32: EmitCompareConstant(inst, false, false, true); return;
+		case O::V_CMPX_TRU_F32: EmitCompareConstant(inst, true, false, true); return;
 		case O::V_CMP_EQ_F32:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdEqual32, false, false);
 			return;
@@ -396,6 +408,10 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMPX_NGT_F32:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordLessThanEqual32, false, true);
 			return;
+		case O::V_CMP_F_F16: EmitCompareConstant(inst, false, false, false); return;
+		case O::V_CMP_TRU_F16: EmitCompareConstant(inst, true, false, false); return;
+		case O::V_CMPX_F_F16: EmitCompareConstant(inst, false, false, true); return;
+		case O::V_CMPX_TRU_F16: EmitCompareConstant(inst, true, false, true); return;
 		case O::V_CMP_EQ_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdEqual32, true, false);
 			return;
@@ -404,6 +420,9 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			return;
 		case O::V_CMP_LG_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdNotEqual32, true, false);
+			return;
+		case O::V_CMPX_LG_F16:
+			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdNotEqual32, true, true);
 			return;
 		case O::V_CMP_GT_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdGreaterThan32, true, false);
@@ -429,14 +448,30 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMPX_LE_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdLessThanEqual32, true, true);
 			return;
+		case O::V_CMP_O_F16: EmitFloatOrderedCompare(inst, true, false, false, true); return;
+		case O::V_CMP_U_F16: EmitFloatOrderedCompare(inst, false, false, false, true); return;
+		case O::V_CMPX_O_F16: EmitFloatOrderedCompare(inst, true, true, false, true); return;
+		case O::V_CMPX_U_F16: EmitFloatOrderedCompare(inst, false, true, false, true); return;
 		case O::V_CMP_NGE_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordLessThan32, true, false);
+			return;
+		case O::V_CMPX_NGE_F16:
+			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordLessThan32, true, true);
+			return;
+		case O::V_CMP_NLG_F16:
+			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordEqual32, true, false);
+			return;
+		case O::V_CMPX_NLG_F16:
+			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordEqual32, true, true);
 			return;
 		case O::V_CMP_NGT_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordLessThanEqual32, true, false);
 			return;
 		case O::V_CMPX_NGT_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordLessThanEqual32, true, true);
+			return;
+		case O::V_CMP_NLE_F16:
+			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordGreaterThan32, true, false);
 			return;
 		case O::V_CMPX_NLE_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordGreaterThan32, true, true);

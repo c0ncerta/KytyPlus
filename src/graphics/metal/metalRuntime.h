@@ -215,7 +215,8 @@ public:
 	    std::span<const MetalSpecConstantValue> spec_values    = {},
 	    std::string*                            out_error      = nullptr,
 	    MetalPipelineBinaryArchive*             binary_archive = nullptr,
-	    bool*                                   out_cache_hit  = nullptr);
+	    bool*                                   out_cache_hit  = nullptr,
+	    bool                                    safe_math      = false);
 	~MetalComputePipeline();
 	KYTY_CLASS_NO_COPY(MetalComputePipeline);
 

@@ -31,7 +31,9 @@
 #include <cctype>
 #include <cstring>
 #include <fmt/format.h>
+#include <fstream>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
 #include <string_view>
@@ -242,17 +244,323 @@ std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPip
 }
 
 #if defined(__APPLE__)
+namespace {
+
+constexpr uint32_t kMslAbiCacheMagic   = 0x4c534d4bu; // "KMSL"
+constexpr uint32_t kMslAbiCacheVersion = 1u;
+
+struct MslAbiDiskHeader {
+	uint32_t magic        = 0;
+	uint32_t version      = 0;
+	uint64_t payload_xxh3 = 0;
+	uint32_t payload_size = 0;
+	uint32_t reserved     = 0;
+};
+static_assert(sizeof(MslAbiDiskHeader) == 24);
+
+std::filesystem::path ComputeMetalAbiCachePath(const std::filesystem::path& msl_cache_dir,
+                                               std::span<const uint32_t>    spirv,
+                                               const MetalAbiOptions&       opts) {
+	if (msl_cache_dir.empty() || spirv.empty()) {
+		return {};
+	}
+	struct PackedKey {
+		uint32_t magic                                  = kMslAbiCacheMagic;
+		uint32_t version                                = kMslAbiCacheVersion;
+		uint32_t msl_major                              = 0;
+		uint32_t eff_msl_minor                          = 0;
+		uint8_t  use_argument_buffers                   = 0;
+		uint8_t  flip_vert_y                            = 0;
+		uint8_t  fixup_clipspace                        = 0;
+		uint8_t  force_active_argument_buffer_resources = 0;
+		uint32_t argument_buffer_slot                   = 0;
+		uint32_t push_constant_slot                     = 0;
+		uint32_t vertex_buffer_base_slot                = 0;
+		uint64_t spirv_words                            = 0;
+	};
+	PackedKey key {};
+	key.msl_major            = opts.msl_major;
+	key.eff_msl_minor        = EffectiveMetalMslMinor(opts.msl_major, opts.msl_minor);
+	key.use_argument_buffers = opts.use_argument_buffers ? 1u : 0u;
+	key.flip_vert_y          = opts.flip_vert_y ? 1u : 0u;
+	key.fixup_clipspace      = opts.fixup_clipspace ? 1u : 0u;
+	key.force_active_argument_buffer_resources =
+	    opts.force_active_argument_buffer_resources ? 1u : 0u;
+	key.argument_buffer_slot    = opts.argument_buffer_slot;
+	key.push_constant_slot      = opts.push_constant_slot;
+	key.vertex_buffer_base_slot = opts.vertex_buffer_base_slot;
+	key.spirv_words             = spirv.size();
+
+	const uint64_t     seed = XXH3_64bits(&key, sizeof(key));
+	const XXH128_hash_t h   = XXH3_128bits_withSeed(spirv.data(), spirv.size_bytes(), seed);
+	return msl_cache_dir /
+	       fmt::format("{:016x}_{:016x}_{}.mslabi", h.high64, h.low64, spirv.size());
+}
+
+void AppendPodBytes(std::vector<uint8_t>& out, const void* data, size_t size) {
+	const auto* p = static_cast<const uint8_t*>(data);
+	out.insert(out.end(), p, p + size);
+}
+
+template <typename T>
+void AppendPod(std::vector<uint8_t>& out, const T& v) {
+	AppendPodBytes(out, &v, sizeof(T));
+}
+
+void AppendString(std::vector<uint8_t>& out, std::string_view s) {
+	const uint32_t len = static_cast<uint32_t>(s.size());
+	AppendPod(out, len);
+	if (len > 0) {
+		AppendPodBytes(out, s.data(), len);
+	}
+}
+
+template <typename T>
+bool ReadPod(std::span<const uint8_t> bytes, size_t& pos, T& out) {
+	if (sizeof(T) > bytes.size() - pos) {
+		return false;
+	}
+	std::memcpy(&out, bytes.data() + pos, sizeof(T));
+	pos += sizeof(T);
+	return true;
+}
+
+bool ReadString(std::span<const uint8_t> bytes, size_t& pos, std::string& out) {
+	uint32_t len = 0;
+	if (!ReadPod(bytes, pos, len) || len > bytes.size() - pos) {
+		return false;
+	}
+	out.assign(reinterpret_cast<const char*>(bytes.data() + pos), len);
+	pos += len;
+	return true;
+}
+
+bool TryLoadCachedMetalAbi(const std::filesystem::path& path, MetalAbiTranslatedShader& out) {
+	if (path.empty()) {
+		return false;
+	}
+	std::error_code ec;
+	const auto      fsize = std::filesystem::file_size(path, ec);
+	if (ec || fsize < sizeof(MslAbiDiskHeader) || fsize > 128ull * 1024ull * 1024ull) {
+		return false;
+	}
+	std::ifstream file(path, std::ios::binary);
+	if (!file.is_open()) {
+		return false;
+	}
+	std::vector<uint8_t> bytes(static_cast<size_t>(fsize));
+	if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(fsize))) {
+		return false;
+	}
+
+	MslAbiDiskHeader hdr {};
+	std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+	if (hdr.magic != kMslAbiCacheMagic || hdr.version != kMslAbiCacheVersion ||
+	    hdr.payload_size != bytes.size() - sizeof(hdr)) {
+		std::filesystem::remove(path, ec);
+		return false;
+	}
+	const std::span<const uint8_t> payload(bytes.data() + sizeof(hdr), hdr.payload_size);
+	if (XXH3_64bits(payload.data(), payload.size()) != hdr.payload_xxh3) {
+		std::filesystem::remove(path, ec);
+		return false;
+	}
+
+	size_t                   pos = 0;
+	MetalAbiTranslatedShader parsed {};
+	uint8_t                  stage_u8 = 0;
+	uint8_t                  u_arg = 0, u_pc = 0, u_psb = 0, u_bsb = 0;
+	if (!ReadPod(payload, pos, stage_u8) || !ReadString(payload, pos, parsed.entry_point) ||
+	    !ReadString(payload, pos, parsed.msl_source) || !ReadPod(payload, pos, u_arg) ||
+	    !ReadPod(payload, pos, u_pc) || !ReadPod(payload, pos, u_psb) ||
+	    !ReadPod(payload, pos, u_bsb) ||
+	    !ReadPod(payload, pos, parsed.argument_buffer_slot) ||
+	    !ReadPod(payload, pos, parsed.push_constant_slot) ||
+	    !ReadPod(payload, pos, parsed.buffer_size_arg_id) ||
+	    !ReadPod(payload, pos, parsed.buffer_size_count) ||
+	    !ReadPod(payload, pos, parsed.vertex_buffer_base_slot) ||
+	    !ReadPod(payload, pos, parsed.workgroup_size) ||
+	    !ReadPod(payload, pos, parsed.msl_major) || !ReadPod(payload, pos, parsed.msl_minor)) {
+		std::filesystem::remove(path, ec);
+		return false;
+	}
+	if (stage_u8 > static_cast<uint8_t>(MetalShaderStage::Task)) {
+		std::filesystem::remove(path, ec);
+		return false;
+	}
+	parsed.stage                       = static_cast<MetalShaderStage>(stage_u8);
+	parsed.uses_argument_buffer        = (u_arg != 0);
+	parsed.uses_push_constants         = (u_pc != 0);
+	parsed.uses_physical_storage_buffer = (u_psb != 0);
+	parsed.uses_buffer_size_buffer     = (u_bsb != 0);
+
+	uint32_t binding_cnt = 0;
+	if (!ReadPod(payload, pos, binding_cnt) || binding_cnt > 4096u) {
+		std::filesystem::remove(path, ec);
+		return false;
+	}
+	parsed.bindings.resize(binding_cnt);
+	for (uint32_t i = 0; i < binding_cnt; ++i) {
+		auto&   b       = parsed.bindings[i];
+		uint8_t kind_u8 = 0, wr_u8 = 0, used_u8 = 0;
+		if (!ReadPod(payload, pos, kind_u8) ||
+		    kind_u8 > static_cast<uint8_t>(MetalBindingKind::PushConstant) ||
+		    !ReadPod(payload, pos, b.descriptor_set) || !ReadPod(payload, pos, b.binding) ||
+		    !ReadPod(payload, pos, b.msl_index) || !ReadPod(payload, pos, b.msl_sampler_index) ||
+		    !ReadPod(payload, pos, b.count) || !ReadPod(payload, pos, wr_u8) ||
+		    !ReadPod(payload, pos, used_u8) || !ReadString(payload, pos, b.name)) {
+			std::filesystem::remove(path, ec);
+			return false;
+		}
+		b.kind        = static_cast<MetalBindingKind>(kind_u8);
+		b.is_writable = (wr_u8 != 0);
+		b.is_used     = (used_u8 != 0);
+	}
+
+	uint32_t spec_cnt = 0;
+	if (!ReadPod(payload, pos, spec_cnt) || spec_cnt > 4096u) {
+		std::filesystem::remove(path, ec);
+		return false;
+	}
+	parsed.spec_constants.resize(spec_cnt);
+	for (uint32_t i = 0; i < spec_cnt; ++i) {
+		auto&   sc     = parsed.spec_constants[i];
+		uint8_t b_u8   = 0;
+		if (!ReadPod(payload, pos, sc.constant_id) || !ReadPod(payload, pos, sc.default_u32) ||
+		    !ReadPod(payload, pos, b_u8)) {
+			std::filesystem::remove(path, ec);
+			return false;
+		}
+		sc.is_bool = (b_u8 != 0);
+	}
+
+	if (pos != payload.size() || parsed.msl_source.empty()) {
+		std::filesystem::remove(path, ec);
+		return false;
+	}
+	parsed.ok = true;
+	out       = std::move(parsed);
+	return true;
+}
+
+void SaveCachedMetalAbiAtomic(const std::filesystem::path& path,
+                              const MetalAbiTranslatedShader& shader) {
+	if (path.empty() || !shader.ok || shader.msl_source.empty()) {
+		return;
+	}
+	std::error_code ec;
+	if (std::filesystem::exists(path, ec) &&
+	    std::filesystem::file_size(path, ec) >= sizeof(MslAbiDiskHeader) && !ec) {
+		return;
+	}
+	std::filesystem::create_directories(path.parent_path(), ec);
+
+	std::vector<uint8_t> buf;
+	buf.reserve(sizeof(MslAbiDiskHeader) + 256u + shader.msl_source.size());
+	buf.resize(sizeof(MslAbiDiskHeader), 0u);
+
+	const uint8_t stage_u8 = static_cast<uint8_t>(shader.stage);
+	const uint8_t u_arg    = shader.uses_argument_buffer ? 1u : 0u;
+	const uint8_t u_pc     = shader.uses_push_constants ? 1u : 0u;
+	const uint8_t u_psb    = shader.uses_physical_storage_buffer ? 1u : 0u;
+	const uint8_t u_bsb    = shader.uses_buffer_size_buffer ? 1u : 0u;
+	AppendPod(buf, stage_u8);
+	AppendString(buf, shader.entry_point);
+	AppendString(buf, shader.msl_source);
+	AppendPod(buf, u_arg);
+	AppendPod(buf, u_pc);
+	AppendPod(buf, u_psb);
+	AppendPod(buf, u_bsb);
+	AppendPod(buf, shader.argument_buffer_slot);
+	AppendPod(buf, shader.push_constant_slot);
+	AppendPod(buf, shader.buffer_size_arg_id);
+	AppendPod(buf, shader.buffer_size_count);
+	AppendPod(buf, shader.vertex_buffer_base_slot);
+	AppendPod(buf, shader.workgroup_size);
+	AppendPod(buf, shader.msl_major);
+	AppendPod(buf, shader.msl_minor);
+
+	const uint32_t binding_cnt = static_cast<uint32_t>(shader.bindings.size());
+	AppendPod(buf, binding_cnt);
+	for (const auto& b: shader.bindings) {
+		const uint8_t kind_u8 = static_cast<uint8_t>(b.kind);
+		const uint8_t wr_u8   = b.is_writable ? 1u : 0u;
+		const uint8_t used_u8 = b.is_used ? 1u : 0u;
+		AppendPod(buf, kind_u8);
+		AppendPod(buf, b.descriptor_set);
+		AppendPod(buf, b.binding);
+		AppendPod(buf, b.msl_index);
+		AppendPod(buf, b.msl_sampler_index);
+		AppendPod(buf, b.count);
+		AppendPod(buf, wr_u8);
+		AppendPod(buf, used_u8);
+		AppendString(buf, b.name);
+	}
+
+	const uint32_t spec_cnt = static_cast<uint32_t>(shader.spec_constants.size());
+	AppendPod(buf, spec_cnt);
+	for (const auto& sc: shader.spec_constants) {
+		const uint8_t b_u8 = sc.is_bool ? 1u : 0u;
+		AppendPod(buf, sc.constant_id);
+		AppendPod(buf, sc.default_u32);
+		AppendPod(buf, b_u8);
+	}
+
+	const size_t payload_sz = buf.size() - sizeof(MslAbiDiskHeader);
+	if (payload_sz > std::numeric_limits<uint32_t>::max()) {
+		return;
+	}
+	MslAbiDiskHeader hdr {};
+	hdr.magic        = kMslAbiCacheMagic;
+	hdr.version      = kMslAbiCacheVersion;
+	hdr.payload_size = static_cast<uint32_t>(payload_sz);
+	hdr.payload_xxh3 = XXH3_64bits(buf.data() + sizeof(MslAbiDiskHeader), payload_sz);
+	std::memcpy(buf.data(), &hdr, sizeof(hdr));
+
+	static std::atomic<uint64_t> g_tmp_seq {0};
+	std::filesystem::path        tmp_path = path;
+	tmp_path += fmt::format(".tmp.{}", g_tmp_seq.fetch_add(1, std::memory_order_relaxed));
+	bool wrote = false;
+	{
+		std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+		if (out.is_open()) {
+			out.write(reinterpret_cast<const char*>(buf.data()),
+			          static_cast<std::streamsize>(buf.size()));
+			out.flush();
+			wrote = out.good();
+		}
+	}
+	if (wrote) {
+		std::filesystem::rename(tmp_path, path, ec);
+		if (ec) {
+			std::filesystem::remove(tmp_path, ec);
+		}
+	} else {
+		std::filesystem::remove(tmp_path, ec);
+	}
+}
+
+} // namespace
+
 PipelineCache::Pipeline::~Pipeline() = default;
 
 MetalAbiTranslatedShader TranslateMetalAbiVariant(std::span<const uint32_t> spirv,
                                                   bool flip_vert_y, bool fixup_clipspace,
-                                                  uint64_t shader_id) {
+                                                  uint64_t shader_id,
+                                                  const std::filesystem::path& msl_cache_dir) {
 	MetalAbiOptions opts {};
 	opts.msl_major            = 3;
 	opts.msl_minor            = 2;
 	opts.use_argument_buffers = true;
 	opts.flip_vert_y          = flip_vert_y;
 	opts.fixup_clipspace      = fixup_clipspace;
+	const auto cache_path     = ComputeMetalAbiCachePath(msl_cache_dir, spirv, opts);
+	if (!cache_path.empty()) {
+		MetalAbiTranslatedShader cached;
+		if (TryLoadCachedMetalAbi(cache_path, cached)) {
+			return cached;
+		}
+	}
 	const auto t_trans0       = std::chrono::steady_clock::now();
 	auto translated           = TranslateSpirvToMslWithAbi(spirv, opts);
 	const auto trans_ms       = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -267,6 +575,9 @@ MetalAbiTranslatedShader TranslateMetalAbiVariant(std::span<const uint32_t> spir
 		EXIT("Metal SPIRV-Cross translation failed (shader id=%" PRIu64 "): %s\n", shader_id,
 		     translated.error.c_str());
 	}
+	if (!cache_path.empty()) {
+		SaveCachedMetalAbiAtomic(cache_path, translated);
+	}
 	return translated;
 }
 
@@ -275,12 +586,24 @@ const MetalAbiTranslatedShader& GetOrTranslateMetalShader(const ShaderProgram& p
 	EXIT_IF(program.metal_data == nullptr || program.metal_data->spirv.empty());
 	const size_t idx =
 	    (flip_vert_y ? 1u : 0u) | (fixup_clipspace ? 2u : 0u);
+	std::lock_guard<std::mutex> lock(program.metal_data->mutex);
 	auto& slot = program.metal_data->variants[idx];
 	if (!slot.has_value()) {
 		slot = TranslateMetalAbiVariant(program.metal_data->spirv, flip_vert_y, fixup_clipspace,
-		                                program.id);
+		                                program.id, program.metal_data->msl_cache_dir);
 	}
 	return *slot;
+}
+
+bool HasTranslatedMetalShaderVariant(const ShaderProgram& program, bool flip_vert_y,
+                                     bool fixup_clipspace) {
+	if (program.metal_data == nullptr) {
+		return false;
+	}
+	const size_t idx =
+	    (flip_vert_y ? 1u : 0u) | (fixup_clipspace ? 2u : 0u);
+	std::lock_guard<std::mutex> lock(program.metal_data->mutex);
+	return program.metal_data->variants[idx].has_value();
 }
 #endif
 
@@ -386,13 +709,11 @@ struct PipelineCache::ProgramCache {
 
 #if defined(__APPLE__)
 		if (graphics.use_metal) {
-			auto data    = std::make_shared<MetalShaderVariants>();
-			data->spirv  = std::move(result.spirv);
+			auto data           = std::make_shared<MetalShaderVariants>();
+			data->spirv         = std::move(result.spirv);
+			data->msl_cache_dir = msl_cache_dir;
 			ShaderProgram prog {.id = ++next_shader_id, .module = nullptr, .metal_data = data};
 			data->flat_alias_locations_mask = CollectMetalFlatAliasLocationMask(data->spirv);
-			if (data->flat_alias_locations_mask == 0) {
-				(void)GetOrTranslateMetalShader(prog, false, false);
-			}
 			if (ShaderDiag::ComputeCaptureEnabled() && options.stage == ShaderType::Compute) {
 				const auto& translated_msl = GetOrTranslateMetalShader(prog, false, false);
 				ShaderDiag::CompiledShaderCaptureArtifact artifact;
@@ -609,6 +930,9 @@ struct PipelineCache::ProgramCache {
 	std::unordered_map<ProgramKey, SourceEntry, ProgramKeyHash> programs;
 	ProgramKey                                                  lookup_key;
 	GraphicContext&                                             graphics;
+#if defined(__APPLE__)
+	std::filesystem::path                                       msl_cache_dir;
+#endif
 	uint64_t                                                    next_shader_id = 0;
 };
 
@@ -698,7 +1022,22 @@ void PipelineCache::InitializeDriverCache() {
 		} else {
 			const auto air_dir = path + ".air";
 			m_metal_binary_archive->SetAirCacheDirectory(air_dir.c_str());
-			m_metal_saved_add_count = 0;
+			m_metal_msl_cache_dir = path + ".msl";
+			std::error_code msl_ec;
+			std::filesystem::create_directories(m_metal_msl_cache_dir, msl_ec);
+			for (const auto& entry:
+			     std::filesystem::directory_iterator(m_metal_msl_cache_dir, msl_ec)) {
+				if (msl_ec) {
+					break;
+				}
+				std::error_code item_ec;
+				const auto      fname = entry.path().filename().string();
+				if (entry.is_regular_file(item_ec) && fname.find(".tmp.") != std::string::npos) {
+					std::filesystem::remove(entry.path(), item_ec);
+				}
+			}
+			m_program_cache->msl_cache_dir = m_metal_msl_cache_dir;
+			m_metal_saved_add_count        = 0;
 			m_next_metal_cache_save = std::chrono::steady_clock::now() + MetalCacheSaveInterval;
 		}
 		return;
@@ -1365,7 +1704,10 @@ void PipelineCache::PrewarmComputePipelines(std::span<const PrewarmComputeReques
 
 	const auto                t0           = std::chrono::steady_clock::now();
 	std::atomic<size_t>       next_idx {0};
-	const size_t              worker_count = std::min<size_t>(jobs.size(), 6u);
+	const size_t              hw_threads =
+	    std::max<size_t>(6u, std::min<size_t>(std::thread::hardware_concurrency(), 8u));
+	const size_t              worker_count = std::min<size_t>(jobs.size(), hw_threads);
+	std::mutex                flush_meta_mutex;
 	std::vector<std::thread>  workers;
 	workers.reserve(worker_count);
 	for (size_t w = 0; w < worker_count; ++w) {
@@ -1378,6 +1720,17 @@ void PipelineCache::PrewarmComputePipelines(std::span<const PrewarmComputeReques
 				auto& job = jobs[idx];
 				CreatePipelineInternal(m_graphics, *job.pipeline, job.input_info, job.program,
 				                       m_driver_cache, m_metal_binary_archive.get());
+				if (m_metal_binary_archive != nullptr && !m_driver_cache_path.empty() &&
+				    m_metal_binary_archive->ConsumeFlushRequest()) {
+					{
+						std::lock_guard<std::mutex> meta_lock(flush_meta_mutex);
+						if (!Common::File::IsFileExisting(m_metal_meta_path)) {
+							WriteMetalArchiveMeta(m_metal_meta_path, m_graphics.metal_device);
+						}
+					}
+					const auto path = Common::PathToString(m_driver_cache_path);
+					m_metal_binary_archive->RequestShardSaveAsync(path.c_str());
+				}
 			}
 		});
 	}

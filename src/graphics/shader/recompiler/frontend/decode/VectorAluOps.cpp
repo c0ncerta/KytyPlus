@@ -230,13 +230,15 @@ constexpr VopcOpcodeInfo VOPC_OPCODE_LIST[] = {
     {0x0au, Opcode::V_CMP_NLG_F32},        {0x0bu, Opcode::V_CMP_NGT_F32},
     {0x0cu, Opcode::V_CMP_NLE_F32},        {0x0du, Opcode::V_CMP_NEQ_F32},
     {0x0eu, Opcode::V_CMP_NLT_F32},        {0x0fu, Opcode::V_CMP_TRU_F32},
-    {0x11u, Opcode::V_CMPX_LT_F32},        {0x12u, Opcode::V_CMPX_EQ_F32},
+    {0x10u, Opcode::V_CMPX_F_F32},         {0x11u, Opcode::V_CMPX_LT_F32},
+    {0x12u, Opcode::V_CMPX_EQ_F32},
     {0x13u, Opcode::V_CMPX_LE_F32},        {0x14u, Opcode::V_CMPX_GT_F32},
     {0x15u, Opcode::V_CMPX_LG_F32},        {0x16u, Opcode::V_CMPX_GE_F32},
     {0x17u, Opcode::V_CMPX_O_F32},         {0x18u, Opcode::V_CMPX_U_F32},
     {0x19u, Opcode::V_CMPX_NGE_F32},       {0x1au, Opcode::V_CMPX_NLG_F32},
     {0x1bu, Opcode::V_CMPX_NGT_F32},       {0x1cu, Opcode::V_CMPX_NLE_F32},
     {0x1du, Opcode::V_CMPX_NEQ_F32},       {0x1eu, Opcode::V_CMPX_NLT_F32},
+    {0x1fu, Opcode::V_CMPX_TRU_F32},
     {0x20u, Opcode::V_CMP_F_F64, false},    {0x21u, Opcode::V_CMP_LT_F64, false},
     {0x22u, Opcode::V_CMP_EQ_F64, false},   {0x23u, Opcode::V_CMP_LE_F64, false},
     {0x24u, Opcode::V_CMP_GT_F64, false},   {0x25u, Opcode::V_CMP_LG_F64, false},
@@ -262,10 +264,11 @@ constexpr VopcOpcodeInfo VOPC_OPCODE_LIST[] = {
     {0x8au, Opcode::V_CMP_EQ_I16},         {0x8bu, Opcode::V_CMP_LE_I16},
     {0x8cu, Opcode::V_CMP_GT_I16},         {0x8du, Opcode::V_CMP_NE_I16},
     {0x8eu, Opcode::V_CMP_GE_I16},         {0x8fu, Opcode::V_CMP_CLASS_F16, false},
-    {0x91u, Opcode::V_CMPX_LT_I32},
+    {0x90u, Opcode::V_CMPX_F_I32},         {0x91u, Opcode::V_CMPX_LT_I32},
     {0x92u, Opcode::V_CMPX_EQ_I32},        {0x93u, Opcode::V_CMPX_LE_I32},
     {0x94u, Opcode::V_CMPX_GT_I32},        {0x95u, Opcode::V_CMPX_NE_I32},
-    {0x96u, Opcode::V_CMPX_GE_I32},        {0x98u, Opcode::V_CMPX_CLASS_F32},
+    {0x96u, Opcode::V_CMPX_GE_I32},        {0x97u, Opcode::V_CMPX_T_I32},
+    {0x98u, Opcode::V_CMPX_CLASS_F32},
     {0x99u, Opcode::V_CMPX_LT_I16, false}, {0x9au, Opcode::V_CMPX_EQ_I16, false},
     {0x9bu, Opcode::V_CMPX_LE_I16, false}, {0x9cu, Opcode::V_CMPX_GT_I16, false},
     {0x9du, Opcode::V_CMPX_NE_I16, false}, {0x9eu, Opcode::V_CMPX_GE_I16, false},
@@ -274,15 +277,18 @@ constexpr VopcOpcodeInfo VOPC_OPCODE_LIST[] = {
     {0xabu, Opcode::V_CMP_LE_U16},         {0xacu, Opcode::V_CMP_GT_U16},
     {0xadu, Opcode::V_CMP_NE_U16},         {0xaeu, Opcode::V_CMP_GE_U16},
     {0xb9u, Opcode::V_CMPX_LT_U16, false}, {0xbau, Opcode::V_CMPX_EQ_U16, false},
-    {0xbcu, Opcode::V_CMPX_GT_U16},        {0xbdu, Opcode::V_CMPX_NE_U16, false},
+    {0xbbu, Opcode::V_CMPX_LE_U16, false}, {0xbcu, Opcode::V_CMPX_GT_U16},
+    {0xbdu, Opcode::V_CMPX_NE_U16, false}, {0xbeu, Opcode::V_CMPX_GE_U16, false},
     {0xc0u, Opcode::V_CMP_F_U32},
     {0xc1u, Opcode::V_CMP_LT_U32},         {0xc2u, Opcode::V_CMP_EQ_U32},
     {0xc3u, Opcode::V_CMP_LE_U32},         {0xc4u, Opcode::V_CMP_GT_U32},
     {0xc5u, Opcode::V_CMP_NE_U32},         {0xc6u, Opcode::V_CMP_GE_U32},
-    {0xc7u, Opcode::V_CMP_T_U32},          {0xd1u, Opcode::V_CMPX_LT_U32},
+    {0xc7u, Opcode::V_CMP_T_U32},          {0xd0u, Opcode::V_CMPX_F_U32},
+    {0xd1u, Opcode::V_CMPX_LT_U32},
     {0xd2u, Opcode::V_CMPX_EQ_U32},        {0xd3u, Opcode::V_CMPX_LE_U32},
     {0xd4u, Opcode::V_CMPX_GT_U32},        {0xd5u, Opcode::V_CMPX_NE_U32},
-    {0xd6u, Opcode::V_CMPX_GE_U32},        {0xa0u, Opcode::V_CMP_F_I64, false},
+    {0xd6u, Opcode::V_CMPX_GE_U32},        {0xd7u, Opcode::V_CMPX_T_U32},
+    {0xa0u, Opcode::V_CMP_F_I64, false},
     {0xa1u, Opcode::V_CMP_LT_I64, false},  {0xa2u, Opcode::V_CMP_EQ_I64, false},
     {0xa3u, Opcode::V_CMP_LE_I64, false},  {0xa4u, Opcode::V_CMP_GT_I64, false},
     {0xa5u, Opcode::V_CMP_NE_I64, false},  {0xa6u, Opcode::V_CMP_GE_I64, false},
@@ -298,17 +304,23 @@ constexpr VopcOpcodeInfo VOPC_OPCODE_LIST[] = {
     {0xf1u, Opcode::V_CMPX_LT_U64, false}, {0xf2u, Opcode::V_CMPX_EQ_U64, false},
     {0xf3u, Opcode::V_CMPX_LE_U64, false}, {0xf4u, Opcode::V_CMPX_GT_U64, false},
     {0xf5u, Opcode::V_CMPX_NE_U64, false}, {0xf6u, Opcode::V_CMPX_GE_U64, false},
-    {0xf7u, Opcode::V_CMPX_T_U64, false},  {0xc9u, Opcode::V_CMP_LT_F16},
+    {0xf7u, Opcode::V_CMPX_T_U64, false},
+    {0xc8u, Opcode::V_CMP_F_F16},          {0xc9u, Opcode::V_CMP_LT_F16},
     {0xcau, Opcode::V_CMP_EQ_F16},         {0xcbu, Opcode::V_CMP_LE_F16},
     {0xccu, Opcode::V_CMP_GT_F16},         {0xcdu, Opcode::V_CMP_LG_F16},
-    {0xceu, Opcode::V_CMP_GE_F16},         {0xe9u, Opcode::V_CMP_NGE_F16},
-    {0xebu, Opcode::V_CMP_NGT_F16},
-    {0xedu, Opcode::V_CMP_NEQ_F16},        {0xeeu, Opcode::V_CMP_NLT_F16},
-    {0xd9u, Opcode::V_CMPX_LT_F16},        {0xdau, Opcode::V_CMPX_EQ_F16},
-    {0xdbu, Opcode::V_CMPX_LE_F16},        {0xdcu, Opcode::V_CMPX_GT_F16},
-    {0xdeu, Opcode::V_CMPX_GE_F16},        {0xfbu, Opcode::V_CMPX_NGT_F16},
+    {0xceu, Opcode::V_CMP_GE_F16},         {0xcfu, Opcode::V_CMP_O_F16},
+    {0xe8u, Opcode::V_CMP_U_F16},          {0xe9u, Opcode::V_CMP_NGE_F16},
+    {0xeau, Opcode::V_CMP_NLG_F16},        {0xebu, Opcode::V_CMP_NGT_F16},
+    {0xecu, Opcode::V_CMP_NLE_F16},        {0xedu, Opcode::V_CMP_NEQ_F16},
+    {0xeeu, Opcode::V_CMP_NLT_F16},        {0xefu, Opcode::V_CMP_TRU_F16},
+    {0xd8u, Opcode::V_CMPX_F_F16},         {0xd9u, Opcode::V_CMPX_LT_F16},
+    {0xdau, Opcode::V_CMPX_EQ_F16},        {0xdbu, Opcode::V_CMPX_LE_F16},
+    {0xdcu, Opcode::V_CMPX_GT_F16},        {0xddu, Opcode::V_CMPX_LG_F16},
+    {0xdeu, Opcode::V_CMPX_GE_F16},        {0xdfu, Opcode::V_CMPX_O_F16},
+    {0xf8u, Opcode::V_CMPX_U_F16},         {0xf9u, Opcode::V_CMPX_NGE_F16},
+    {0xfau, Opcode::V_CMPX_NLG_F16},       {0xfbu, Opcode::V_CMPX_NGT_F16},
     {0xfcu, Opcode::V_CMPX_NLE_F16},       {0xfdu, Opcode::V_CMPX_NEQ_F16},
-    {0xfeu, Opcode::V_CMPX_NLT_F16},
+    {0xfeu, Opcode::V_CMPX_NLT_F16},       {0xffu, Opcode::V_CMPX_TRU_F16},
 };
 
 constexpr auto VOPC_OPS = Detail::MakeOpcodeTable<0x100>(VOPC_OPCODE_LIST);
@@ -964,25 +976,40 @@ bool IsVopcFloatCompareOpcode(Opcode opcode) {
 		case Opcode::V_CMPX_NLE_F32:
 		case Opcode::V_CMPX_NEQ_F32:
 		case Opcode::V_CMPX_NLT_F32:
+		case Opcode::V_CMPX_F_F32:
+		case Opcode::V_CMPX_TRU_F32:
+		case Opcode::V_CMP_F_F16:
 		case Opcode::V_CMP_LT_F16:
 		case Opcode::V_CMP_EQ_F16:
 		case Opcode::V_CMP_LE_F16:
 		case Opcode::V_CMP_GT_F16:
 		case Opcode::V_CMP_LG_F16:
 		case Opcode::V_CMP_GE_F16:
+		case Opcode::V_CMP_O_F16:
+		case Opcode::V_CMP_U_F16:
 		case Opcode::V_CMP_NGE_F16:
+		case Opcode::V_CMP_NLG_F16:
 		case Opcode::V_CMP_NGT_F16:
+		case Opcode::V_CMP_NLE_F16:
 		case Opcode::V_CMP_NEQ_F16:
 		case Opcode::V_CMP_NLT_F16:
+		case Opcode::V_CMP_TRU_F16:
+		case Opcode::V_CMPX_F_F16:
 		case Opcode::V_CMPX_LT_F16:
 		case Opcode::V_CMPX_EQ_F16:
 		case Opcode::V_CMPX_LE_F16:
 		case Opcode::V_CMPX_GT_F16:
+		case Opcode::V_CMPX_LG_F16:
 		case Opcode::V_CMPX_GE_F16:
+		case Opcode::V_CMPX_O_F16:
+		case Opcode::V_CMPX_U_F16:
+		case Opcode::V_CMPX_NGE_F16:
+		case Opcode::V_CMPX_NLG_F16:
 		case Opcode::V_CMPX_NGT_F16:
 		case Opcode::V_CMPX_NLE_F16:
 		case Opcode::V_CMPX_NEQ_F16:
 		case Opcode::V_CMPX_NLT_F16:
+		case Opcode::V_CMPX_TRU_F16:
 		case Opcode::V_CMP_CLASS_F32:
 		case Opcode::V_CMP_CLASS_F16:
 		case Opcode::V_CMPX_CLASS_F16:
@@ -1537,6 +1564,70 @@ bool SupportsNativeVop3Clamp(Opcode opcode) {
 	       opcode == Opcode::V_MAD_I16;
 }
 
+bool IsVopc16BitOpcode(Opcode opcode) {
+	switch (opcode) {
+		case Opcode::V_CMP_CLASS_F16:
+		case Opcode::V_CMPX_CLASS_F16:
+		case Opcode::V_CMP_LT_I16:
+		case Opcode::V_CMP_EQ_I16:
+		case Opcode::V_CMP_LE_I16:
+		case Opcode::V_CMP_GT_I16:
+		case Opcode::V_CMP_NE_I16:
+		case Opcode::V_CMP_GE_I16:
+		case Opcode::V_CMPX_LT_I16:
+		case Opcode::V_CMPX_EQ_I16:
+		case Opcode::V_CMPX_LE_I16:
+		case Opcode::V_CMPX_GT_I16:
+		case Opcode::V_CMPX_NE_I16:
+		case Opcode::V_CMPX_GE_I16:
+		case Opcode::V_CMP_LT_U16:
+		case Opcode::V_CMP_EQ_U16:
+		case Opcode::V_CMP_LE_U16:
+		case Opcode::V_CMP_GT_U16:
+		case Opcode::V_CMP_NE_U16:
+		case Opcode::V_CMP_GE_U16:
+		case Opcode::V_CMPX_LT_U16:
+		case Opcode::V_CMPX_EQ_U16:
+		case Opcode::V_CMPX_LE_U16:
+		case Opcode::V_CMPX_GT_U16:
+		case Opcode::V_CMPX_NE_U16:
+		case Opcode::V_CMPX_GE_U16:
+		case Opcode::V_CMP_F_F16:
+		case Opcode::V_CMP_LT_F16:
+		case Opcode::V_CMP_EQ_F16:
+		case Opcode::V_CMP_LE_F16:
+		case Opcode::V_CMP_GT_F16:
+		case Opcode::V_CMP_LG_F16:
+		case Opcode::V_CMP_GE_F16:
+		case Opcode::V_CMP_O_F16:
+		case Opcode::V_CMP_U_F16:
+		case Opcode::V_CMP_NGE_F16:
+		case Opcode::V_CMP_NLG_F16:
+		case Opcode::V_CMP_NGT_F16:
+		case Opcode::V_CMP_NLE_F16:
+		case Opcode::V_CMP_NEQ_F16:
+		case Opcode::V_CMP_NLT_F16:
+		case Opcode::V_CMP_TRU_F16:
+		case Opcode::V_CMPX_F_F16:
+		case Opcode::V_CMPX_LT_F16:
+		case Opcode::V_CMPX_EQ_F16:
+		case Opcode::V_CMPX_LE_F16:
+		case Opcode::V_CMPX_GT_F16:
+		case Opcode::V_CMPX_LG_F16:
+		case Opcode::V_CMPX_GE_F16:
+		case Opcode::V_CMPX_O_F16:
+		case Opcode::V_CMPX_U_F16:
+		case Opcode::V_CMPX_NGE_F16:
+		case Opcode::V_CMPX_NLG_F16:
+		case Opcode::V_CMPX_NGT_F16:
+		case Opcode::V_CMPX_NLE_F16:
+		case Opcode::V_CMPX_NEQ_F16:
+		case Opcode::V_CMPX_NLT_F16:
+		case Opcode::V_CMPX_TRU_F16: return true;
+		default: return false;
+	}
+}
+
 bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mix,
                                        bool carry_in_out, bool scalar_dst, uint32_t abs,
                                        uint32_t op_sel, uint32_t clamp, uint32_t omod,
@@ -1544,6 +1635,7 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 	const bool source_modifiers = SupportsNativeVop3SourceModifiers(opcode);
 	const bool result_modifiers = SupportsNativeVop3ResultModifiers(opcode);
 	const bool clamp_modifier   = SupportsNativeVop3Clamp(opcode);
+	const uint32_t bad_op_sel   = IsVopc16BitOpcode(opcode) ? (op_sel & ~0x3u) : op_sel;
 
 	if (permlane) {
 		return abs != 0u || (op_sel & ~0x3u) != 0u || clamp != 0u || omod != 0u || neg != 0u;
@@ -1581,13 +1673,13 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 		default: break;
 	}
 	if (source_modifiers) {
-		return op_sel != 0u || (omod != 0u && !result_modifiers) ||
+		return bad_op_sel != 0u || (omod != 0u && !result_modifiers) ||
 		       (clamp != 0u && !clamp_modifier);
 	}
 	if (result_modifiers) {
 		return abs != 0u || op_sel != 0u || neg != 0u;
 	}
-	return abs != 0u || op_sel != 0u || clamp != 0u || omod != 0u || neg != 0u;
+	return abs != 0u || bad_op_sel != 0u || clamp != 0u || omod != 0u || neg != 0u;
 }
 
 void ApplyNativeVop3SourceModifiers(Instruction& inst, uint32_t abs, uint32_t neg) {
@@ -1630,6 +1722,10 @@ bool IsVopcCompareExec(Opcode opcode) {
 		case Opcode::V_CMPX_NLE_F32:
 		case Opcode::V_CMPX_NEQ_F32:
 		case Opcode::V_CMPX_NLT_F32:
+		case Opcode::V_CMPX_F_F32:
+		case Opcode::V_CMPX_TRU_F32:
+		case Opcode::V_CMPX_F_I32:
+		case Opcode::V_CMPX_T_I32:
 		case Opcode::V_CMPX_LT_I32:
 		case Opcode::V_CMPX_EQ_I32:
 		case Opcode::V_CMPX_LE_I32:
@@ -1638,6 +1734,8 @@ bool IsVopcCompareExec(Opcode opcode) {
 		case Opcode::V_CMPX_GE_I32:
 		case Opcode::V_CMPX_CLASS_F32:
 		case Opcode::V_CMPX_CLASS_F16:
+		case Opcode::V_CMPX_F_U32:
+		case Opcode::V_CMPX_T_U32:
 		case Opcode::V_CMPX_LT_U32:
 		case Opcode::V_CMPX_EQ_U32:
 		case Opcode::V_CMPX_LE_U32:
@@ -1668,17 +1766,26 @@ bool IsVopcCompareExec(Opcode opcode) {
 		case Opcode::V_CMPX_GE_I16:
 		case Opcode::V_CMPX_LT_U16:
 		case Opcode::V_CMPX_EQ_U16:
+		case Opcode::V_CMPX_LE_U16:
 		case Opcode::V_CMPX_GT_U16:
 		case Opcode::V_CMPX_NE_U16:
+		case Opcode::V_CMPX_GE_U16:
+		case Opcode::V_CMPX_F_F16:
 		case Opcode::V_CMPX_LT_F16:
 		case Opcode::V_CMPX_EQ_F16:
 		case Opcode::V_CMPX_LE_F16:
 		case Opcode::V_CMPX_GT_F16:
+		case Opcode::V_CMPX_LG_F16:
 		case Opcode::V_CMPX_GE_F16:
+		case Opcode::V_CMPX_O_F16:
+		case Opcode::V_CMPX_U_F16:
+		case Opcode::V_CMPX_NGE_F16:
+		case Opcode::V_CMPX_NLG_F16:
 		case Opcode::V_CMPX_NGT_F16:
 		case Opcode::V_CMPX_NLE_F16:
 		case Opcode::V_CMPX_NEQ_F16:
-		case Opcode::V_CMPX_NLT_F16: return true;
+		case Opcode::V_CMPX_NLT_F16:
+		case Opcode::V_CMPX_TRU_F16: return true;
 		default: return false;
 	}
 }
@@ -1897,6 +2004,10 @@ void DecodeVop3(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 	if (vop3_vopc) {
 		DecodeScalarSource(src1, pc, inst.src1);
 		inst.src_count = 2;
+		if (IsVopc16BitOpcode(inst.opcode)) {
+			inst.src0.op_sel = (op_sel & 0x1u) != 0u;
+			inst.src1.op_sel = (op_sel & 0x2u) != 0u;
+		}
 		if (native_source_modifiers) {
 			ApplyNativeVop3SourceModifiers(inst, abs, neg);
 		}

@@ -911,7 +911,7 @@ void GuestGpu::PrewarmPendingCompute(const Submission&                submission
 	};
 
 	std::vector<ScannedComputeDispatch> scanned;
-	scanned.reserve(16u);
+	scanned.reserve(64u);
 
 	if ((submission.type == SubmissionType::Graphics ||
 	     submission.type == SubmissionType::Compute) &&
@@ -928,7 +928,7 @@ void GuestGpu::PrewarmPendingCompute(const Submission&                submission
 	}
 
 	for (const auto& slice: queued) {
-		if (scanned.size() >= 64u) {
+		if (scanned.size() >= 128u) {
 			break;
 		}
 		if (slice.commands.empty()) {

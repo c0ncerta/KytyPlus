@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -109,6 +110,8 @@ struct PipelineVertexInputState {
 struct MetalShaderVariants {
 	std::vector<uint32_t>                                      spirv;
 	uint32_t                                                   flat_alias_locations_mask = 0;
+	std::filesystem::path                                      msl_cache_dir;
+	mutable std::mutex                                         mutex;
 	std::array<std::optional<MetalAbiTranslatedShader>, 4>     variants;
 };
 #endif
@@ -244,6 +247,7 @@ private:
 #if defined(__APPLE__)
 	std::unique_ptr<MetalPipelineBinaryArchive> m_metal_binary_archive;
 	std::filesystem::path                       m_metal_meta_path;
+	std::filesystem::path                       m_metal_msl_cache_dir;
 	std::chrono::steady_clock::time_point       m_next_metal_cache_save;
 	uint64_t                                    m_metal_saved_add_count = 0;
 #endif
@@ -278,9 +282,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 #if defined(__APPLE__)
 [[nodiscard]] MetalAbiTranslatedShader TranslateMetalAbiVariant(
-    std::span<const uint32_t> spirv, bool flip_vert_y, bool fixup_clipspace, uint64_t shader_id);
+    std::span<const uint32_t> spirv, bool flip_vert_y, bool fixup_clipspace, uint64_t shader_id,
+    const std::filesystem::path& msl_cache_dir = {});
 [[nodiscard]] const MetalAbiTranslatedShader& GetOrTranslateMetalShader(
     const ShaderProgram& program, bool flip_vert_y, bool fixup_clipspace);
+[[nodiscard]] bool HasTranslatedMetalShaderVariant(const ShaderProgram& program, bool flip_vert_y,
+                                                   bool fixup_clipspace);
 #endif
 
 } // namespace Libs::Graphics
