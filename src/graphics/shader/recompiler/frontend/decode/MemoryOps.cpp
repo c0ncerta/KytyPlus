@@ -50,8 +50,12 @@ constexpr MemoryOpcodeInfo MUBUF_OPCODE_LIST[] = {
     {0x1eu, Opcode::BUFFER_STORE_DWORDX4, 4, 32},
     {0x1fu, Opcode::BUFFER_STORE_DWORDX3, 3, 32},
     {0x20u, Opcode::BUFFER_LOAD_UBYTE_D16, 1, 8},
+    {0x21u, Opcode::BUFFER_LOAD_UBYTE_D16_HI, 1, 8},
+    {0x22u, Opcode::BUFFER_LOAD_SBYTE_D16, 1, 8, true},
+    {0x23u, Opcode::BUFFER_LOAD_SBYTE_D16_HI, 1, 8, true},
     {0x24u, Opcode::BUFFER_LOAD_SHORT_D16, 1, 16},
     {0x25u, Opcode::BUFFER_LOAD_SHORT_D16_HI, 1, 16},
+    {0x26u, Opcode::BUFFER_LOAD_FORMAT_D16_HI_X, 1, 16, false, false, true},
     {0x27u, Opcode::BUFFER_STORE_FORMAT_D16_HI_X, 1, 16, false, false, true},
     {0x30u, Opcode::BUFFER_ATOMIC_SWAP, 1, 32},
     {0x31u, Opcode::BUFFER_ATOMIC_CMPSWAP, 1, 32},
@@ -71,8 +75,12 @@ constexpr MemoryOpcodeInfo MUBUF_OPCODE_LIST[] = {
     {0x59u, Opcode::BUFFER_ATOMIC_AND_X2, 2, 32},
     {0x5au, Opcode::BUFFER_ATOMIC_OR_X2, 2, 32},
     {0x80u, Opcode::BUFFER_LOAD_FORMAT_D16_X, 1, 16, false, false, true},
+    {0x81u, Opcode::BUFFER_LOAD_FORMAT_D16_XY, 1, 16, false, false, true},
+    {0x82u, Opcode::BUFFER_LOAD_FORMAT_D16_XYZ, 2, 16, false, false, true},
     {0x83u, Opcode::BUFFER_LOAD_FORMAT_D16_XYZW, 2, 16, false, false, true},
     {0x84u, Opcode::BUFFER_STORE_FORMAT_D16_X, 1, 16, false, false, true},
+    {0x85u, Opcode::BUFFER_STORE_FORMAT_D16_XY, 1, 16, false, false, true},
+    {0x86u, Opcode::BUFFER_STORE_FORMAT_D16_XYZ, 2, 16, false, false, true},
     {0x87u, Opcode::BUFFER_STORE_FORMAT_D16_XYZW, 2, 16, false, false, true},
 };
 
@@ -314,15 +322,26 @@ void DecodeMubuf(uint32_t pc, std::span<const uint32_t> code, uint32_t word_inde
 	}
 
 	DecodeVectorGpr(vdata, inst.dst);
-	if (inst.opcode == Opcode::BUFFER_LOAD_FORMAT_D16_XYZW ||
-	    inst.opcode == Opcode::BUFFER_STORE_FORMAT_D16_XYZW) {
+	if (inst.opcode == Opcode::BUFFER_LOAD_FORMAT_D16_XY ||
+	    inst.opcode == Opcode::BUFFER_STORE_FORMAT_D16_XY) {
+		inst.data_components = 2u;
+	} else if (inst.opcode == Opcode::BUFFER_LOAD_FORMAT_D16_XYZ ||
+	           inst.opcode == Opcode::BUFFER_STORE_FORMAT_D16_XYZ) {
+		inst.data_components = 3u;
+	} else if (inst.opcode == Opcode::BUFFER_LOAD_FORMAT_D16_XYZW ||
+	           inst.opcode == Opcode::BUFFER_STORE_FORMAT_D16_XYZW) {
 		inst.data_components = 4u;
 	}
 	if (inst.opcode == Opcode::BUFFER_LOAD_FORMAT_D16_X ||
 	    inst.opcode == Opcode::BUFFER_LOAD_UBYTE_D16 ||
-	    inst.opcode == Opcode::BUFFER_LOAD_SHORT_D16 ||
-	    inst.opcode == Opcode::BUFFER_LOAD_SHORT_D16_HI) {
-		inst.dst.sdwa_sel = inst.opcode == Opcode::BUFFER_LOAD_SHORT_D16_HI ? 5u : 4u;
+	    inst.opcode == Opcode::BUFFER_LOAD_SBYTE_D16 ||
+	    inst.opcode == Opcode::BUFFER_LOAD_SHORT_D16) {
+		inst.dst.sdwa_sel = 4u;
+	} else if (inst.opcode == Opcode::BUFFER_LOAD_FORMAT_D16_HI_X ||
+	           inst.opcode == Opcode::BUFFER_LOAD_UBYTE_D16_HI ||
+	           inst.opcode == Opcode::BUFFER_LOAD_SBYTE_D16_HI ||
+	           inst.opcode == Opcode::BUFFER_LOAD_SHORT_D16_HI) {
+		inst.dst.sdwa_sel = 5u;
 	} else if (inst.opcode == Opcode::BUFFER_STORE_BYTE_D16_HI) {
 		inst.dst.sdwa_sel = 2u;
 	} else if (inst.opcode == Opcode::BUFFER_STORE_SHORT_D16_HI ||

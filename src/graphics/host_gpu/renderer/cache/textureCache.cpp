@@ -16,6 +16,11 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalHandles.h"
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -589,6 +594,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	const bool dest_depth   = destination.info.IsDepth();
 	const bool direct_copy =
 	    source.info.GetColorTransform() == destination.info.GetColorTransform() &&
+	    (!m_graphics.use_metal || source.info.IsBlock() == destination.info.IsBlock()) &&
 	    (source.backing.image_type == destination.backing.image_type ||
 	     (source.backing.image_type != vk::ImageType::e1D &&
 	      destination.backing.image_type != vk::ImageType::e1D)) &&
@@ -827,8 +833,42 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (requested.GetColorTransform() != cached.info.GetColorTransform()) {
 			return {ExpandImage(requested, cached_id)};
 		}
-		if (requested.IsBlock() && !cached.info.IsBlock()) {
-			return {ExpandImage(requested, cached_id)};
+		if (requested.IsBlock() != cached.info.IsBlock() &&
+		    (requested.IsBlock() ||
+		     !static_cast<bool>(cached.backing.flags &
+		                        vk::ImageCreateFlagBits::eBlockTexelViewCompatible))) {
+			// Metal cannot view a block-compressed backing as uncompressed texel blocks.
+			const uint32_t cb = cached.info.IsBlock() ? 4u : 1u;
+			const uint32_t rb = requested.IsBlock() ? 4u : 1u;
+			const auto block_grid_matches = [&]() {
+				if (cached.info.extent.depth != requested.extent.depth ||
+				    cached.info.resources.layers != requested.resources.layers ||
+				    (!requested.IsBlock() && cached.IsGpuModified() &&
+				     requested.resources.levels > cached.info.resources.levels)) {
+					return false;
+				}
+				const uint32_t levels =
+				    std::min(cached.info.resources.levels, requested.resources.levels);
+				for (uint32_t level = 0; level < levels; ++level) {
+					const auto cw =
+					    (std::max(cached.info.extent.width >> level, 1u) + cb - 1u) / cb;
+					const auto ch =
+					    (std::max(cached.info.extent.height >> level, 1u) + cb - 1u) / cb;
+					const auto rw =
+					    (std::max(requested.extent.width >> level, 1u) + rb - 1u) / rb;
+					const auto rh =
+					    (std::max(requested.extent.height >> level, 1u) + rb - 1u) / rb;
+					if (cw != rw || ch != rh) {
+						return false;
+					}
+				}
+				return true;
+			};
+			if (block_grid_matches()) {
+				return {ExpandImage(requested, cached_id)};
+			}
+			BcAlias::Resolve(*this, cached_id, merged_id);
+			return {merged_id};
 		}
 		// Volume depth is not an array-layer count. A larger depth can retain the
 		// same block-slice layout while requiring a larger native image.
@@ -885,24 +925,26 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		     static_cast<uint32_t>(cached.info.tile_mode));
 	}
 
-	const int32_t requested_mip = requested.MipOf(cached.info);
-	if (requested_mip >= 0) {
-		const int32_t layer = requested.SliceOf(cached.info, requested_mip);
-		return {cached_id, requested_mip, layer};
-	}
-
-	const int32_t mip = cached.info.MipOf(requested);
-	if (mip >= 0) {
-		const int32_t layer = cached.info.SliceOf(requested, mip);
-		if (!merged_id) {
-			return {ExpandImage(requested, cached_id)};
+	if (!m_graphics.use_metal || requested.IsBlock() == cached.info.IsBlock()) {
+		const int32_t requested_mip = requested.MipOf(cached.info);
+		if (requested_mip >= 0) {
+			const int32_t layer = requested.SliceOf(cached.info, requested_mip);
+			return {cached_id, requested_mip, layer};
 		}
-		cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
-		m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
-		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(mip),
-		             static_cast<uint32_t>(layer));
-		FreeImage(cached_id);
-		return {merged_id};
+
+		const int32_t mip = cached.info.MipOf(requested);
+		if (mip >= 0) {
+			const int32_t layer = cached.info.SliceOf(requested, mip);
+			if (!merged_id) {
+				return {ExpandImage(requested, cached_id)};
+			}
+			cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
+			m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
+			CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(mip),
+			             static_cast<uint32_t>(layer));
+			FreeImage(cached_id);
+			return {merged_id};
+		}
 	}
 	if (requested.data.address >= cached.info.data.address && safe_to_delete) {
 		FreeImage(cached_id);
@@ -1222,7 +1264,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				result = id;
 				break;
 			}
-			if (SameBacking(image.info, desc.info, exact_format)) {
+			if (SameBacking(image.info, desc.info, exact_format) &&
+			    (!m_graphics.use_metal || image.info.IsBlock() == desc.info.IsBlock())) {
 				result = id;
 			} else if (image.SafeToDownload() &&
 			           BcAlias::Matches(desc.info, image.info)) {
@@ -1331,6 +1374,26 @@ bool TextureCache::CopyFsrInput(CommandBuffer& command, uint64_t address, uint64
     TouchImage(*source);
     const auto aspect = destination.format == vk::Format::eD32Sfloat ?
         vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
+#if defined(__APPLE__)
+    if (m_graphics.use_metal) {
+        auto* session = command.MetalSession();
+        if (session == nullptr || source->backing.metal_texture == nullptr ||
+            destination.metal_texture == nullptr) {
+            return false;
+        }
+        source->Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+                        nullptr);
+        session->CopyTextureRegion(source->backing.metal_texture->NativeHandle(), 0, 0, 0, 0, 0,
+                                   destination.metal_texture->NativeHandle(), 0, 0, 0, 0, 0,
+                                   destination.extent.width, destination.extent.height,
+                                   destination.extent.depth);
+        destination.state = {vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead,
+                             vk::ImageLayout::eShaderReadOnlyOptimal};
+        destination.subresource_states.clear();
+        return true;
+    }
+#endif
     auto cmd = command.Handle();
     source->Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {}, cmd);
     vk::ImageMemoryBarrier2 barrier {};
@@ -1634,6 +1697,97 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		}
 	}
 	command.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto* session = command.MetalSession();
+		EXIT_IF(session == nullptr || image.backing.metal_texture == nullptr);
+		const bool is_color = range.aspectMask == vk::ImageAspectFlagBits::eColor;
+		const char* num_fmt = vk::componentNumericFormat(format, 0);
+		double      clear_rgba[4] {};
+		if (is_color) {
+			if (std::strcmp(num_fmt, "UINT") == 0) {
+				for (int i = 0; i < 4; ++i) {
+					clear_rgba[i] = static_cast<double>(clear.color.uint32[i]);
+				}
+			} else if (std::strcmp(num_fmt, "SINT") == 0) {
+				for (int i = 0; i < 4; ++i) {
+					clear_rgba[i] = static_cast<double>(clear.color.int32[i]);
+				}
+			} else {
+				for (int i = 0; i < 4; ++i) {
+					clear_rgba[i] = static_cast<double>(clear.color.float32[i]);
+				}
+			}
+		}
+		if (format != image.backing.format || (image.info.IsVolume() && !full_image)) {
+			EXIT_NOT_IMPLEMENTED(!is_color || range.levelCount != 1);
+			void* target_tex = image.backing.metal_texture->NativeHandle();
+			if (format != image.backing.format) {
+				ImageViewInfo view {};
+				view.format = format;
+				if (image.info.IsVolume()) {
+					view.type        = vk::ImageViewType::e3D;
+					view.base_level  = 0;
+					view.level_count = image.info.resources.levels;
+					view.base_layer  = 0;
+					view.layer_count = 1;
+				} else {
+					view.type =
+					    range.layerCount == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
+					view.base_level  = range.baseMipLevel;
+					view.base_layer  = range.baseArrayLayer;
+					view.layer_count = range.layerCount;
+				}
+				view.usage        = vk::ImageUsageFlagBits::eColorAttachment;
+				auto* view_mtl    = ToMetalTextureView(image.FindView(view));
+				EXIT_IF(view_mtl == nullptr);
+				target_tex = view_mtl->NativeHandle();
+			}
+			image.Transit(vk::ImageLayout::eColorAttachmentOptimal,
+			              vk::AccessFlagBits2::eColorAttachmentWrite, {}, nullptr);
+			if (image.info.IsVolume()) {
+				session->ClearTextureColor(
+				    target_tex, image.info.extent.width, image.info.extent.height,
+				    range.baseMipLevel, 1, range.baseArrayLayer, range.layerCount, true,
+				    clear_rgba);
+			} else {
+				const uint32_t mip_w = std::max(image.info.extent.width >> range.baseMipLevel, 1u);
+				const uint32_t mip_h = std::max(image.info.extent.height >> range.baseMipLevel, 1u);
+				session->ClearTextureColor(target_tex, mip_w, mip_h, 0, 1, 0, range.layerCount,
+				                           false, clear_rgba);
+			}
+			CommitGpuWrite(image);
+			return;
+		}
+		image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+		              nullptr);
+		const uint32_t slice_base = image.info.IsVolume() ? 0u : range.baseArrayLayer;
+		const uint32_t slice_cnt  = image.info.IsVolume() ? image.info.extent.depth : range.layerCount;
+		const uint32_t host_mip_levels = std::max(1u, image.backing.mip_levels);
+		if (range.baseMipLevel < host_mip_levels) {
+			const uint32_t host_level_count =
+			    std::min(range.levelCount, host_mip_levels - range.baseMipLevel);
+			if (is_color) {
+				session->ClearTextureColor(
+				    image.backing.metal_texture->NativeHandle(), image.info.extent.width,
+				    image.info.extent.height, range.baseMipLevel, host_level_count, slice_base,
+				    slice_cnt, image.info.IsVolume(), clear_rgba);
+			} else {
+				const bool clear_depth =
+				    static_cast<bool>(range.aspectMask & vk::ImageAspectFlagBits::eDepth);
+				const bool clear_stencil =
+				    static_cast<bool>(range.aspectMask & vk::ImageAspectFlagBits::eStencil);
+				session->ClearTextureDepthStencil(
+				    image.backing.metal_texture->NativeHandle(), image.info.extent.width,
+				    image.info.extent.height, range.baseMipLevel, host_level_count, slice_base,
+				    slice_cnt, clear_depth, static_cast<double>(clear.depthStencil.depth),
+				    clear_stencil, clear.depthStencil.stencil);
+			}
+		}
+		CommitGpuWrite(image);
+		return;
+	}
+#endif
 	// Transfer clears use the backing format; aliased clears must encode through their view.
 	if (format != image.backing.format || (image.info.IsVolume() && !full_image)) {
 		EXIT_NOT_IMPLEMENTED(range.aspectMask != vk::ImageAspectFlagBits::eColor ||
@@ -1842,6 +1996,23 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	download.Flush(offset, range.size);
 
 	DownloadImage(image, download, offset, range.size, image.info.resources.levels);
+	m_scheduler.EndRendering();
+#if defined(__APPLE__)
+	if (!m_graphics.use_metal) {
+		vk::BufferMemoryBarrier barrier {};
+		barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
+		                        vk::AccessFlagBits::eShaderWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer              = download.Handle();
+		barrier.offset              = offset;
+		barrier.size                = range.size;
+		m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                                               vk::PipelineStageFlagBits::eHost, {}, 0,
+		                                               nullptr, 1, &barrier, 0, nullptr);
+	}
+#else
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
 	                        vk::AccessFlagBits::eShaderWrite;
@@ -1851,10 +2022,10 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	barrier.buffer              = download.Handle();
 	barrier.offset              = offset;
 	barrier.size                = range.size;
-	m_scheduler.EndRendering();
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
+#endif
 	m_scheduler.DeferPriorityOperation([&download, range, mapped, offset] {
 		download.Invalidate(offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, mapped, range.size);
@@ -2060,16 +2231,25 @@ void TextureCache::MakeRoomForImageLocked(uint64_t needed, bool force) {
 		if ((!force && usage + needed <= target) || (force && freed >= needed)) {
 			return;
 		}
-		const uint64_t tick = m_gc_tick++;
+		// Advance LRU age only at frame/GC boundaries; incrementing m_gc_tick per allocation
+		// would immediately evict textures created earlier in the same frame before retirement.
+		const uint64_t tick = m_gc_tick;
+		if (!force && tick == 0) {
+			return;
+		}
 		m_total_used_memory = usage;
 		CollectLocked(tick, true, 512, 1);
 		const uint64_t after = m_graphics.GetDeviceMemoryUsage();
 		freed += usage > after ? usage - after : 0;
 		// Console as well as file: reporters paste terminal output, and this is the only record of
-		// how much memory the cache was chasing.
-		Log::WriteToConsoleAndLog(fmt::format(
-		    "TextureCache: evicting to fit {:#x} bytes ({}), device usage {:#x} -> {:#x} of {:#x}\n",
-		    needed, force ? "allocation refused" : "predicted", usage, after, budget));
+		// how much memory the cache was chasing. Throttle repeated flat-usage logs within one tick
+		// because deferred deletions cannot reduce device usage until their command batch retires.
+		if (after < usage || force || m_last_stall_evict_tick != tick) {
+			m_last_stall_evict_tick = tick;
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "TextureCache: evicting to fit {:#x} bytes ({}), device usage {:#x} -> {:#x} of {:#x}\n",
+			    needed, force ? "allocation refused" : "predicted", usage, after, budget));
+		}
 		if (after >= usage) {
 			return; // Nothing reclaimable right now; repeating the pass cannot help.
 		}

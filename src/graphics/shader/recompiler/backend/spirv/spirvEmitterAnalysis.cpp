@@ -30,6 +30,29 @@ bool PixelParameterIsCustom(const EmitterState& state, uint32_t attr) {
 	       ShaderPixelParameterIsCustom(*state.input_info.pixel, attr);
 }
 
+MrtScalarKind MrtOutputScalarKind(const EmitterState& state, uint32_t export_index) {
+	if (state.program.stage != ShaderType::Pixel || state.input_info.pixel == nullptr ||
+	    export_index >= std::size(state.input_info.pixel->target_output_mode)) {
+		return MrtScalarKind::Float;
+	}
+	const auto* px  = state.input_info.pixel;
+	const auto  bit = static_cast<uint8_t>(1u << export_index);
+	if ((px->target_packed_unorm_mask & bit) != 0u || (px->target_uint_mask & bit) != 0u) {
+		return MrtScalarKind::Uint;
+	}
+	if ((px->target_sint_mask & bit) != 0u) {
+		return MrtScalarKind::Sint;
+	}
+	const auto mode = px->target_output_mode[export_index];
+	if (mode == 7u) {
+		return MrtScalarKind::Uint;
+	}
+	if (mode == 8u) {
+		return MrtScalarKind::Sint;
+	}
+	return MrtScalarKind::Float;
+}
+
 uint32_t OutputVariableForExport(const EmitterState& state, const IR::ExportInfo& exp) {
 	if (exp.kind == IR::ExportTargetKind::Position && exp.index == 0) {
 		return state.per_vertex_variable;
@@ -198,18 +221,26 @@ uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampl
 }
 
 uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t mip,
-                                uint32_t array_index) {
+                                uint32_t array_index, bool non_uniform) {
 	const auto& image = state.program.info.images.at(resource);
 	EXIT_IF(mip >= image.mip_count);
 	const auto kind = IR::DescriptorBindingForImage(image);
 	EXIT_IF(!kind.has_value());
-	if (array_index == 0u) {
+	const bool dynamic = array_index != 0u;
+	if (!dynamic) {
 		array_index = ConstantU32(state, image.descriptor_index + mip);
 	}
 	const auto& definition = state.images[IR::ImageBindingIndex(*kind)];
-	return DescriptorElementPointer(state, definition.pointer_type, definition.variable,
-	                                array_index, *kind, resource,
-	                                "image descriptor array was not emitted");
+	const auto  pointer    = DescriptorElementPointer(state, definition.pointer_type, definition.variable,
+	                                                  array_index, *kind, resource,
+	                                                  "image descriptor array was not emitted");
+	if (dynamic && non_uniform) {
+		DecorateNonUniformDescriptor(state, pointer,
+		    IR::ImageBindingResourceClass(*kind) == IR::ImageResourceClass::Storage
+		        ? spv::CapabilityStorageImageArrayNonUniformIndexing
+		        : spv::CapabilitySampledImageArrayNonUniformIndexing);
+	}
+	return pointer;
 }
 
 void EmitStorageImageWrite(EmitterState& state, uint32_t resource, uint32_t mip_lod, uint32_t coord,

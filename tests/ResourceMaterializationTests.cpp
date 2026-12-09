@@ -227,6 +227,17 @@ void TestNativeNestedSrtRefresh() {
                   std::vector<uint32_t>{(*data)[1], table[0], table[1], (*data)[2]},
           "native SRT refresh lost pointer masking, alignment, or current values");
   }
+  // A null (or null-page) SRT pointer must fill itself and dependent child
+  // reads with zeroes cleanly without dereferencing page zero.
+  table = {0u, 0u};
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            snapshot.flattened_srt == std::vector<uint32_t>{0u, 0u, 0u, 0u},
+        "native nested SRT crashed or failed on a null child table pointer");
+  const std::array<uint32_t, 2> null_user_data{};
+  Check(MaterializeResources(plan, {.user_data = null_user_data}, snapshot, specialization) &&
+            snapshot.flattened_srt == std::vector<uint32_t>{0u, 0u, 0u, 0u},
+        "native nested SRT crashed or failed on a null root table pointer");
+  table = pointer_words(first.data());
   Check(!MaterializeResources(plan, {.user_data = std::span(user_data).first(1)},
                               snapshot, specialization),
         "native SRT walk accepted truncated user data");
@@ -275,8 +286,12 @@ void TestNativeNestedSrtRefresh() {
   program.srt_reads.push_back({pointer_high, 2});
   leaf->SetArg(0, emit(ValueOpcode::GetAddressResource, {pointer_low, pointer_high}));
   pointer_high.Instruction()->SetArg(1, Value(8u));
-  Check(ExtractResourcePlan(program).srt_code == nullptr,
+  const auto fallback_plan = ExtractResourcePlan(program);
+  Check(fallback_plan.srt_code == nullptr,
         "native SRT accepted nonadjacent nested pointer words");
+  Check(MaterializeResources(fallback_plan, {.user_data = null_user_data}, snapshot, specialization) &&
+            snapshot.flattened_srt == std::vector<uint32_t>{0u, 0u, 0u},
+        "interpreter SRT fallback crashed or failed on a null root pointer");
 }
 
 void TestIntegerRuntimeValueFollowsSrtReads() {

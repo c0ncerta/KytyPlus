@@ -11,6 +11,9 @@
 #include "common/platform/sysDbg.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#if defined(__APPLE__)
+#include "graphics/presentation/window.h"
+#endif
 #include "emulator.h"
 #include "package/pkgParser.h"
 #include "package/gameImageVolume.h"
@@ -58,7 +61,7 @@ static void PrintUsage() {
 	::printf("%s\n", GetBuildString().c_str());
 	::printf("kyty_emulator --game <dir|elf|image> [options]\n\n");
 	::printf("Options:\n");
-	::printf("  --game <dir|elf|image>               Game directory, ELF, .ffpfsc/.exfat image or .zar archive.\n");
+	::printf("  --game <dir|elf|image>               Game directory, ELF, plaintext NAPS .pkg, .ffpfsc/.exfat image or .zar archive.\n");
 	::printf(
 	    "  --game-patch <json>                  Validated patch plan to apply before entry.\n");
 	::printf("  --install-pkg <pkg>                 Parse/extract a PS4/PS5 .pkg, then exit.\n");
@@ -105,6 +108,9 @@ static void PrintUsage() {
 		::printf("  --network-online                     Report the console as online to libNetCtl.\n");
 ::printf("  --strict-unimplemented               Abort on the first unimplemented graphics path\n"
            "                                       (default: log and skip, keep rendering).\n");
+#endif
+#if defined(__APPLE__)
+	::printf("  --metal-window-smoke               Run native Metal CAMetalLayer/Mesh smoke test, then exit.\n");
 #endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n");
 	::printf("  --rd                                 Enable RenderDoc capture.\n");
@@ -206,8 +212,10 @@ static bool ParseRenderDimension(const std::string& value, uint32_t& out) {
 	return true;
 }
 
-static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_help) {
-	show_help = false;
+static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_help,
+                      bool& metal_window_smoke) {
+	show_help                = false;
+	metal_window_smoke       = false;
 	bool fsr_output_explicit = false;
 
 	for (int i = 1; i < argc; i++) {
@@ -260,6 +268,15 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			continue;
 		}
 
+#if defined(__APPLE__)
+		if (arg == "--metal-window-smoke") {
+			metal_window_smoke = true;
+			continue;
+		}
+#else
+		(void)metal_window_smoke;
+#endif
+
 		if (!arg.starts_with("--")) {
 			::printf("game input must be provided with --game\n");
 			return false;
@@ -282,7 +299,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::File::IsFileExisting(value)) {
 				const auto extension = Common::ToLower(std::filesystem::path(value).extension().string());
-				if (extension == ".ffpfsc" || extension == ".exfat") {
+				if (extension == ".ffpfsc" || extension == ".exfat" || extension == ".pkg") {
 					options.game_image = std::filesystem::absolute(value);
 					// This root exists only in the virtual filesystem; no game files
 					// are extracted or staged on disk.
@@ -521,7 +538,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		options.config.fsr_output_height = 0;
 	}
 
-	return show_help || 	       (!options.install_pkg.empty()) ||
+	return show_help || metal_window_smoke || (!options.install_pkg.empty()) ||
 	       (!options.app0_dir.empty() && !options.elf.empty());
 }
 
@@ -541,14 +558,15 @@ static int Main(int argc, char* argv[]) {
 
 
 	RunOptions options;
-	bool       show_help = false;
+	bool       show_help          = false;
+	bool       metal_window_smoke = false;
 
 	if (argc < 2) {
 		PrintUsage();
 		return 0;
 	}
 
-	if (!ParseArgs(argc, argv, options, show_help)) {
+	if (!ParseArgs(argc, argv, options, show_help, metal_window_smoke)) {
 		PrintUsage();
 		return 1;
 	}
@@ -558,7 +576,14 @@ static int Main(int argc, char* argv[]) {
 		return 0;
 	}
 
-
+#if defined(__APPLE__)
+	if (metal_window_smoke) {
+		const bool ok = Libs::Graphics::WindowMetalSmoke(
+		    options.config.screen_width, options.config.screen_height, 5);
+		::printf("METAL_WINDOW_SMOKE=%s\n", ok ? "OK" : "FAIL");
+		return ok ? 0 : 1;
+	}
+#endif
 
 	if (!options.install_pkg.empty()) {
 		const auto pr = Libs::Firmware::PkgParser::Parse(options.install_pkg.string());

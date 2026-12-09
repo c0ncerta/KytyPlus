@@ -127,6 +127,16 @@ add_library(imgui STATIC
 	imgui/imgui_widgets.cpp
 	imgui/backends/imgui_impl_vulkan.cpp
 )
+if(APPLE)
+	target_sources(imgui PRIVATE
+		imgui/backends/imgui_impl_metal.mm
+	)
+	set_source_files_properties(
+		imgui/backends/imgui_impl_metal.mm
+		PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-w"
+	)
+	target_link_libraries(imgui PUBLIC "-framework Metal")
+endif()
 target_include_directories(imgui PUBLIC
 	"${CMAKE_CURRENT_SOURCE_DIR}/imgui"
 	"${CMAKE_CURRENT_SOURCE_DIR}/imgui/backends"
@@ -224,4 +234,32 @@ endif()
 
 if (CLANG AND MSVC)
 add_subdirectory(winpthread)
+endif()
+
+if(APPLE)
+	set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_ENABLE_UTIL OFF CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_ENABLE_MSL ON CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_SHARED OFF CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS ON CACHE BOOL "" FORCE)
+	set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+	FetchContent_Declare(
+		spirv_cross
+		GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
+		GIT_TAG fb0c1a307cca4b4a9d891837bf4c44d17fe2d324
+		GIT_SHALLOW FALSE
+	)
+	FetchContent_MakeAvailable(spirv_cross)
+	foreach(sc_target IN ITEMS spirv-cross-core spirv-cross-glsl spirv-cross-msl)
+		if(TARGET ${sc_target})
+			target_compile_definitions(${sc_target} PUBLIC SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS=1)
+		endif()
+	endforeach()
+	install(FILES "${spirv_cross_SOURCE_DIR}/LICENSE" DESTINATION "licenses/spirv-cross")
 endif()

@@ -6,7 +6,8 @@
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
 // Collects the shader interface, resource usage and instruction features after resource tracking.
-void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info);
+void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info,
+                       bool split_per_vertex_inputs = false);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
 

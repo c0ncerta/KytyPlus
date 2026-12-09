@@ -183,7 +183,16 @@ static callback_func_t g_test_backing_read                         = nullptr;
 
 #include "memoryAddressSpace.inc"
 
+#if defined(__APPLE__) && defined(__x86_64__)
+bool InGuestAddressWindow(uint64_t address, uint64_t size) {
+	return GuestFreeRangeContains(HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1 - HOST_SYSTEM_MANAGED_MIN, address, size) ||
+	       GuestFreeRangeContains(HOST_USER_MIN, HOST_USER_MAX + 1 - HOST_USER_MIN, address, size) ||
+	       GuestFreeRangeContains(kExtendedMemoryBase, kExtendedMemorySize, address, size);
+}
+#endif
+
 enum class VirtualRangeType {
+	Prt,
 	Reserved,
 	PoolReserved,
 	Direct,
@@ -195,7 +204,7 @@ enum class VirtualRangeType {
 };
 
 static bool IsReservedRangeType(VirtualRangeType type) {
-	return type == VirtualRangeType::Reserved || type == VirtualRangeType::PoolReserved;
+	return type == VirtualRangeType::Reserved || type == VirtualRangeType::Prt || type == VirtualRangeType::PoolReserved;
 }
 
 static bool IsPooledRangeType(VirtualRangeType type) {
@@ -1034,7 +1043,7 @@ static bool SelfTestSub64SharedPlaceholderAlias() {
 #endif
 }
 
-static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size);
+static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size, VirtualRangeType type = VirtualRangeType::Reserved);
 
 void Initialize() {
 	g_flexible_memory_size_frozen = true;
@@ -2649,11 +2658,17 @@ int KYTY_SYSV_ABI KernelMunmap(uint64_t vaddr, size_t len) {
 	return UnmapMemory(vaddr, len);
 }
 
-static bool IsAmmMemoryRange(uint64_t vaddr, size_t size) {
+bool IsAmmMemoryRange(uint64_t vaddr, size_t size) {
 	constexpr uint64_t page_size = 0x4000;
 	return size != 0 && ((vaddr | size) & (page_size - 1)) == 0 &&
 	       vaddr >= kExtendedMemoryBase && vaddr < kExtendedMemoryBase + kExtendedMemorySize &&
 	       size <= kExtendedMemoryBase + kExtendedMemorySize - vaddr;
+}
+
+int MapPrtMemory(uint64_t vaddr, size_t size) {
+	std::lock_guard<std::recursive_mutex> lock(g_memory_operation_mutex);
+	if (!IsAmmMemoryRange(vaddr, size)) return KERNEL_ERROR_EINVAL;
+	return ReplaceFixedRangeWithReserved(vaddr, size, VirtualRangeType::Prt) ? OK : KERNEL_ERROR_ENOMEM;
 }
 
 int UnmapAmmMemory(uint64_t vaddr, size_t size) {
@@ -3031,7 +3046,7 @@ int KYTY_SYSV_ABI KernelCheckedReleaseDirectMemory(int64_t start, size_t len) {
 // The ABI entry points and batch operations hold g_memory_operation_mutex.
 static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
                            int64_t direct_memory_start, size_t alignment, const char* name,
-                           int type = -1) {
+                           int type = -1, VirtualRangeType reservation = VirtualRangeType::Reserved) {
 	if (addr == nullptr) {
 		return KERNEL_ERROR_EFAULT;
 	}
@@ -3143,13 +3158,13 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 #endif
 		{
 			if (g_virtual_ranges->QuerySpan(in_addr, len, &reserved_ranges) &&
-			    std::all_of(reserved_ranges.begin(), reserved_ranges.end(), [](const auto& range) {
-				    return range.type == VirtualRangeType::Reserved;
+			    std::all_of(reserved_ranges.begin(), reserved_ranges.end(), [reservation](const auto& range) {
+				    return range.type == reservation;
 			    })) {
 				UnmapGpuRange(in_addr, len);
 				reserved_target = true;
 			}
-			if (!reserved_target && ReplaceFixedRangeWithReserved(in_addr, len)) {
+			if (!reserved_target && reservation == VirtualRangeType::Reserved && ReplaceFixedRangeWithReserved(in_addr, len)) {
 				reserved_target = true;
 			}
 			if (!reserved_target) {
@@ -3229,7 +3244,7 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 	const bool published = !replaced_mappings.empty() || reserved_target
 	                           ? g_virtual_ranges->ReplaceSpan(
 	                                 out_addr, len, replaced_mappings.empty()
-	                                                    ? VirtualRangeType::Reserved
+	                                                    ? reservation
 	                                                    : VirtualRangeType::Direct,
 	                                 direct_memory_start,
 	                                 prot, memory_type, VirtualRangeType::Direct, name)
@@ -3272,23 +3287,32 @@ int KYTY_SYSV_ABI KernelMapDirectMemory2(void** addr, size_t len, int type, int 
 	return MapDirectMemory(addr, len, prot, flags, direct_memory_start, alignment, "", type);
 }
 
-int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
+int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot, bool require_prt) {
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 	constexpr uint64_t                    page_size = 0x4000;
 	if (!IsAmmMemoryRange(vaddr, size)) return KERNEL_ERROR_EINVAL;
 
+	const auto reservation = require_prt ? VirtualRangeType::Prt : VirtualRangeType::Reserved;
+	if (require_prt) {
+		std::vector<VirtualRanges::Range> span;
+		if (!g_virtual_ranges->QuerySpan(vaddr, size, &span) ||
+		    !std::all_of(span.begin(), span.end(), [](const auto& r) { return r.type == VirtualRangeType::Prt; })) {
+			return KERNEL_ERROR_EACCES;
+		}
+	}
 	PhysicalMemory::PhysicalRanges ranges;
 	if (!g_physical_memory->ReserveAutomatic(size, &ranges)) {
-		return KERNEL_ERROR_EAGAIN;
+		return require_prt ? AMM_ERROR_OUT_OF_PA_PAGES : KERNEL_ERROR_EAGAIN;
 	}
 	uint64_t mapped = 0;
 	for (const auto& [offset, length]: ranges) {
 		void*     address = reinterpret_cast<void*>(vaddr + mapped);
 		const int result  = MapDirectMemory(&address, length, prot, 0x10,
-		                                    static_cast<int64_t>(offset), page_size, "", type);
+		                                    static_cast<int64_t>(offset), page_size, "", type, reservation);
 		if (result != OK) {
 			if (mapped != 0) {
 				EXIT_IF(UnmapMemory(vaddr, mapped) != OK);
+				if (require_prt) EXIT_IF(MapPrtMemory(vaddr, mapped) != OK);
 			}
 			g_physical_memory->RestoreAutomatic(ranges);
 			return result;
@@ -3349,7 +3373,7 @@ int KYTY_SYSV_ABI KernelQueryMemoryProtection(void* addr, void** start, void** e
 	return OK;
 }
 
-static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size) {
+static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size, VirtualRangeType type) {
 
 	struct ReplacedChunk {
 		VirtualRanges::Range                        range {};
@@ -3451,7 +3475,13 @@ static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size) {
 		return ok;
 	};
 
-	UnmapGpuRange(start, size);
+	if (type == VirtualRangeType::Prt) {
+		for (const auto& chunk: chunks) {
+			if (IsCommittedRangeType(chunk.range.type)) UnmapGpuRange(chunk.range.start, chunk.range.size);
+		}
+	} else {
+		UnmapGpuRange(start, size);
+	}
 	g_virtual_ranges->Remove(start, size);
 
 	for (auto& chunk: chunks) {
@@ -3516,7 +3546,7 @@ static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size) {
 #endif
 	{
 		range_added =
-		    g_virtual_ranges->Add(start, size, 0, 0, 0, VirtualRangeType::Reserved, "anon");
+		    g_virtual_ranges->Add(start, size, 0, 0, 0, type, "anon");
 	}
 	if (!range_added) {
 		LOGF_COLOR(Log::Color::Red,
@@ -3588,6 +3618,15 @@ int KYTY_SYSV_ABI KernelReserveVirtualRange(void** addr, size_t len, int flags, 
 			out_addr            = in_addr;
 			range_already_added = true;
 		}
+#if defined(__APPLE__) && defined(__x86_64__)
+		else if (in_addr > HOST_SYSTEM_RESERVED_MAX && in_addr < HOST_USER_MIN &&
+		         len <= HOST_USER_MIN - in_addr) {
+			LOGF("KernelReserveVirtualRange: fixed range outside macOS guest arenas: "
+			     "address=0x%016" PRIx64 " size=0x%016" PRIx64 " flags=0x%08" PRIx32
+			     " user_base=0x%016" PRIx64 "; returning ENOMEM\n",
+			     in_addr, len, static_cast<uint32_t>(flags), HOST_USER_MIN);
+		}
+#endif
 	} else {
 		alignment = (alignment != 0 ? alignment : PAGE_SIZE);
 		out_addr  = FindGuestFreeRange(in_addr, len, alignment);
@@ -3743,7 +3782,12 @@ int KYTY_SYSV_ABI KernelVirtualQuery(const void* addr, int flags, VirtualQueryIn
 	info->is_stack     = (candidate.type == VirtualRangeType::Stack ? 1 : 0);
 	info->is_pooled    = (IsPooledRangeType(candidate.type) ? 1 : 0);
 	info->is_committed = (IsCommittedRangeType(candidate.type) ? 1 : 0);
-	info->is_gpu_prt   = IsInPrtAperture(vaddr);
+	if (info->is_direct) {
+		PhysicalMemory::AllocatedBlock owner {};
+		info->amm_usage = g_physical_memory->Find(candidate.offset, false, &owner) &&
+		                  owner.kind == PhysicalMemory::AllocationKind::Automatic;
+	}
+	info->is_gpu_prt   = candidate.type == VirtualRangeType::Prt || IsInPrtAperture(vaddr);
 	CopyVirtualRangeName(info->name, candidate.name);
 
 	static std::atomic<uint32_t> log_count {0};

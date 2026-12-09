@@ -15,15 +15,17 @@ namespace {
 }
 
 void AddInput(ShaderInfo& info, StageInputKind kind, uint32_t location, uint32_t components,
-              std::string name, bool per_vertex = false) {
+              std::string name, bool per_vertex = false, uint8_t f16_half_mask = 0) {
 	const auto input = std::find_if(info.inputs.begin(), info.inputs.end(), [=](const auto& value) {
 		return value.kind == kind && value.location == location;
 	});
 	if (input == info.inputs.end()) {
-		info.inputs.push_back({kind, location, components, std::move(name), per_vertex});
+		info.inputs.push_back(
+		    {kind, location, components, std::move(name), per_vertex, f16_half_mask});
 	} else {
 		input->component_count = std::max(input->component_count, components);
 		input->per_vertex      = input->per_vertex || per_vertex;
+		input->f16_half_mask   = static_cast<uint8_t>(input->f16_half_mask | f16_half_mask);
 	}
 }
 
@@ -90,6 +92,7 @@ void CollectVertexInputs(const ShaderVertexInputInfo* vertex, ShaderInfo& info,
 
 void CollectPixelInputs(const ShaderPixelInputInfo* pixel, ShaderInfo& info,
                         std::array<bool, 32>& per_vertex,
+                        const std::array<uint8_t, 32>& f16_half_mask,
                         const std::array<uint8_t, 32>& used_components) {
 	if (pixel->HasPositionInput()) {
 		AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
@@ -99,7 +102,11 @@ void CollectPixelInputs(const ShaderPixelInputInfo* pixel, ShaderInfo& info,
 	}
 	// Mixed interpolation modes share raw vertices at their guest export slot.
 	// Rectangle expansion alone supplies separate flat and smooth outputs.
+	auto merged_f16_half_mask = f16_half_mask;
 	for (uint32_t input = 0; input < pixel->input_num; input++) {
+		if (ShaderPixelParameterIsFlat(*pixel, input)) {
+			merged_f16_half_mask[input] = 0;
+		}
 		for (uint32_t alias = 0; alias < pixel->input_num; alias++) {
 			const bool same_mode = ShaderPixelParameterIsFlat(*pixel, input) ==
 			                       ShaderPixelParameterIsFlat(*pixel, alias);
@@ -107,12 +114,16 @@ void CollectPixelInputs(const ShaderPixelInputInfo* pixel, ShaderInfo& info,
 			        ShaderPixelParameterMappedLocation(*pixel, alias) &&
 			    (pixel->parameter_mode != ShaderPixelParameterMode::Rectangle || same_mode)) {
 				per_vertex[input] = per_vertex[input] || per_vertex[alias] || !same_mode;
+				if (!ShaderPixelParameterIsFlat(*pixel, alias)) {
+					merged_f16_half_mask[input] =
+					    static_cast<uint8_t>(merged_f16_half_mask[input] | f16_half_mask[alias]);
+				}
 			}
 		}
 	}
 	for (uint32_t input = 0; input < pixel->input_num; input++) {
 		AddInput(info, StageInputKind::Parameter, input, 4, fmt::format("in_param_{}", input),
-		         per_vertex[input]);
+		         per_vertex[input], merged_f16_half_mask[input]);
 	}
 	for (uint32_t input = 0; input < pixel->input_num; input++) {
 		if (used_components[input] != 0 && per_vertex[input] &&
@@ -270,6 +281,7 @@ void CollectOutput(const Program& program, ShaderStageInputInfo input_info,
 struct InputUsage {
 	std::array<uint8_t, 32> components {};
 	std::array<bool, 32> per_vertex {};
+	std::array<uint8_t, 32> f16_half_mask {};
 	std::array<bool, NumScalarRegs> user_data {};
 	std::array<StageInputKind, static_cast<size_t>(StageInputKind::Parameter)> builtins {};
 	uint32_t builtin_mask = 0;
@@ -285,7 +297,7 @@ struct InputUsage {
 };
 
 void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs,
-           const Inst& inst) {
+           bool split_per_vertex_inputs, const Inst& inst) {
 	auto& info = program.info;
 	const auto op = inst.GetOpcode();
 	const auto buffer_access = BufferAccessOf(op);
@@ -402,6 +414,26 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			    program.stage == ShaderType::Pixel) {
 				auto& components = inputs.components[inst.Arg(0).U32()];
 				components = std::max(components, static_cast<uint8_t>(inst.Arg(1).U32() + 1u));
+			}
+			break;
+		}
+		case ValueOpcode::GetAttributeHalf: {
+			if (program.stage != ShaderType::Pixel || !inst.Arg(0).IsImmediate() ||
+			    inst.Arg(0).GetType() != Type::U32 || !inst.Arg(1).IsImmediate() ||
+			    inst.Arg(1).GetType() != Type::U32 || !inst.Arg(2).IsImmediate() ||
+			    inst.Arg(2).GetType() != Type::U32) {
+				return Fail("half attribute reference is not constant");
+			}
+			if (inst.Arg(1).U32() >= 4u || inst.Arg(2).U32() >= 2u ||
+			    inst.Arg(0).U32() >= input_info.pixel->input_num) {
+				return Fail("half pixel input reference is out of range");
+			}
+			const auto input = inst.Arg(0).U32();
+			auto& components = inputs.components[input];
+			components       = std::max(components, static_cast<uint8_t>(inst.Arg(1).U32() + 1u));
+			inputs.f16_half_mask[input] |= static_cast<uint8_t>(1u << inst.Arg(2).U32());
+			if (!split_per_vertex_inputs && !ShaderPixelParameterIsFlat(*input_info.pixel, input)) {
+				inputs.per_vertex[input] = true;
 			}
 			break;
 		}
@@ -559,7 +591,8 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 
 } // namespace
 
-void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
+void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info,
+                       bool split_per_vertex_inputs) {
 	if (!program.resource_tracking_complete || program.shader_info_complete) {
 		return Fail(!program.resource_tracking_complete ? "shader resources were not tracked"
 		                                                : "shader info already collected");
@@ -580,7 +613,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	InputUsage inputs;
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
-			Visit(program, input_info, inputs, inst);
+			Visit(program, input_info, inputs, split_per_vertex_inputs, inst);
 		}
 	}
 	for (uint32_t index = 0; index < inputs.user_data.size(); index++) {
@@ -598,7 +631,8 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 		case ShaderType::TessellationEvaluation:
 		case ShaderType::Mesh: break;
 		case ShaderType::Pixel:
-			CollectPixelInputs(input_info.pixel, info, inputs.per_vertex, inputs.components);
+			CollectPixelInputs(input_info.pixel, info, inputs.per_vertex, inputs.f16_half_mask,
+			                   inputs.components);
 			if (input_info.pixel->object_primitive_id) {
 				if (std::ranges::any_of(info.outputs, [](const StageOutput& output) {
 					    return output.kind == StageOutputKind::Mrt && output.location == 7u;

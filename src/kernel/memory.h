@@ -119,7 +119,13 @@ void                   RegisterCallbacks(callback_func_t alloc_func, callback_fu
 void                   SetFlexibleMemorySize(uint64_t size);
 int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t size, size_t alignment,
                          int memory_type, int64_t* phys_addr_out, bool automatic = false);
-int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
+constexpr int AMM_ERROR_OUT_OF_PA_PAGES = static_cast<int>(0x8191200a);
+bool IsAmmMemoryRange(uint64_t vaddr, size_t size);
+#if defined(__APPLE__) && defined(__x86_64__)
+bool InGuestAddressWindow(uint64_t address, uint64_t size);
+#endif
+int MapPrtMemory(uint64_t vaddr, size_t size);
+int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot, bool require_prt = false);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);

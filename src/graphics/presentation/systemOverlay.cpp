@@ -11,6 +11,10 @@
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalRuntime.h"
+#include "graphics/presentation/metalOverlayBridge.h"
+#endif
 #include "graphics/presentation/performanceHud.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "imgui.h"
@@ -1040,8 +1044,15 @@ struct SystemOverlay::Impl {
 	void FinishSplash() {
 		g_splash_active.store(false, std::memory_order_release);
 		if (splash_dds[0] || splash_dds[1]) {
-			Common::LockGuard lock(graphics.queue_mutex);
-			RequireVulkanSuccess(graphics.queue.waitIdle(), "retire splash images");
+#if defined(__APPLE__)
+			if (graphics.use_metal) {
+				MetalWaitQueueIdle(graphics.metal_queue);
+			} else
+#endif
+			{
+				Common::LockGuard lock(graphics.queue_mutex);
+				RequireVulkanSuccess(graphics.queue.waitIdle(), "retire splash images");
+			}
 			splash_dds = {};
 		}
 	}
@@ -1130,6 +1141,17 @@ struct SystemOverlay::Impl {
 		EXIT_IF(!ImGui_ImplVulkan_Init(&info));
 		vulkan_initialized = true;
 	}
+
+#if defined(__APPLE__)
+	void EnsureMetal() {
+		EnsureContext();
+		if (metal_initialized) {
+			return;
+		}
+		EXIT_IF(!MetalImGuiInit(graphics.metal_device));
+		metal_initialized = true;
+	}
+#endif
 
 	void DrainInput(OverlaySession session) {
 		std::deque<InputEvent> events;
@@ -1794,7 +1816,8 @@ struct SystemOverlay::Impl {
 		draw->PopClipRect();
 	}
 
-	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count) {
+	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count,
+	                  void* metal_target_texture) {
 		OverlaySnapshot snapshot;
 		const bool      has_overlay = GetOverlaySnapshot(&snapshot);
 		const auto now = Clock::now();
@@ -1805,7 +1828,14 @@ struct SystemOverlay::Impl {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
-		EnsureVulkan(format, image_count);
+#if defined(__APPLE__)
+		if (graphics.use_metal) {
+			EnsureMetal();
+		} else
+#endif
+		{
+			EnsureVulkan(format, image_count);
+		}
 		if (session != snapshot.session) {
 			session       = snapshot.session;
 			focus_pending = true;
@@ -1829,7 +1859,14 @@ struct SystemOverlay::Impl {
 		                     : std::clamp(std::chrono::duration<float>(now - last_frame).count(),
 		                                  1.0f / 1000.0f, 0.1f);
 		last_frame     = now;
-		ImGui_ImplVulkan_NewFrame();
+#if defined(__APPLE__)
+		if (graphics.use_metal) {
+			MetalImGuiNewFrame(metal_target_texture);
+		} else
+#endif
+		{
+			ImGui_ImplVulkan_NewFrame();
+		}
 		ImGui::NewFrame();
 		DrawSplash(frame_extent);
 		GetOverlaySnapshot(&snapshot);
@@ -1922,7 +1959,27 @@ struct SystemOverlay::Impl {
 		command.endRendering();
 	}
 
+#if defined(__APPLE__)
+	void RecordMetal(MetalCommandSession& session, void* target_texture,
+	                 uint32_t width, uint32_t height) {
+		for (const auto& image: splash_dds) {
+			if (image) {
+				image->UploadMetal(session);
+			}
+		}
+		MetalImGuiRender(session, target_texture, width, height, ImGui::GetDrawData());
+	}
+#endif
+
 	void ReleaseVulkan() {
+#if defined(__APPLE__)
+		if (metal_initialized) {
+			ImGui::SetCurrentContext(imgui_context);
+			splash_dds = {};
+			MetalImGuiShutdown();
+			metal_initialized = false;
+		}
+#endif
 		if (!vulkan_initialized) {
 			return;
 		}
@@ -1935,6 +1992,9 @@ struct SystemOverlay::Impl {
 	GraphicContext&                       graphics;
 	ImGuiContext*                         imgui_context      = nullptr;
 	bool                                  vulkan_initialized = false;
+#if defined(__APPLE__)
+	bool                                  metal_initialized  = false;
+#endif
 	bool                                  shift              = false;
 	bool                                  symbol_mode        = false;
 	bool                                  focus_pending      = true;
@@ -1978,13 +2038,21 @@ SystemOverlay::SystemOverlay(GraphicContext& graphics): m_impl(std::make_unique<
 
 SystemOverlay::~SystemOverlay() = default;
 
-bool SystemOverlay::PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_t image_count) {
-	return m_impl->PrepareFrame(extent, format, image_count);
+bool SystemOverlay::PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_t image_count,
+                                 void* metal_target_texture) {
+	return m_impl->PrepareFrame(extent, format, image_count, metal_target_texture);
 }
 
 void SystemOverlay::Record(vk::CommandBuffer command, vk::ImageView target) {
 	m_impl->Record(command, target);
 }
+
+#if defined(__APPLE__)
+void SystemOverlay::RecordMetal(MetalCommandSession& session, void* target_texture,
+                                uint32_t width, uint32_t height) {
+	m_impl->RecordMetal(session, target_texture, width, height);
+}
+#endif
 
 void SystemOverlay::ReleaseVulkan() {
 	m_impl->ReleaseVulkan();

@@ -33,6 +33,11 @@ void ReportVulkanFatal(const char* what, vk::Result result, uint64_t tick, uint3
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
+#if defined(__APPLE__)
+	if (graphics.use_metal) {
+		return;
+	}
+#endif
 	EXIT_IF(graphics.queue_family == static_cast<uint32_t>(-1));
 	vk::CommandPoolCreateInfo create {};
 	create.queueFamilyIndex = graphics.queue_family;
@@ -43,7 +48,9 @@ CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemap
 }
 
 CommandScheduler::CommandPool::~CommandPool() {
-	m_graphics.device.destroyCommandPool(m_pool, nullptr);
+	if (m_pool != nullptr) {
+		m_graphics.device.destroyCommandPool(m_pool, nullptr);
+	}
 }
 
 size_t CommandScheduler::CommandPool::Grow() {
@@ -174,7 +181,12 @@ void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config
 }
 
 void CommandScheduler::BeginRendering(const RenderState& state) {
+	const bool reopened =
+	    !m_command.IsRendering() || !(m_command.CurrentRenderState() == state);
 	Current().BeginRendering(state);
+	if (m_graphics.use_metal && reopened) {
+		m_dynamic_state.Invalidate();
+	}
 }
 
 void CommandScheduler::EndRendering() {
@@ -350,7 +362,12 @@ CommandBuffer& CommandScheduler::Current() {
 
 CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
-	m_command.m_buffer = m_command_pool.Commit();
+#if defined(__APPLE__)
+	if (!m_graphics.use_metal)
+#endif
+	{
+		m_command.m_buffer = m_command_pool.Commit();
+	}
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
 	return m_command;
@@ -365,6 +382,26 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, vk::Queue queue,
 	EXIT_IF(m_command.IsInvalid());
 	EXIT_IF(submit.num_wait_semaphores > SubmitInfo::MaxSemaphores ||
 	        submit.num_signal_semaphores >= SubmitInfo::MaxSemaphores);
+
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		m_command.End();
+		uint64_t tick = 0;
+		{
+			Common::LockGuard lock(queue_mutex);
+			tick            = m_master.NextTick();
+			std::string err;
+			const bool  ok =
+			    m_command.m_metal_session->Commit(m_master.MetalHandle(), tick, false, &err);
+			if (!ok) {
+				LOGF("Metal command submit failed: %s\n", err.c_str());
+			}
+			EXIT_NOT_IMPLEMENTED(!ok);
+			m_command.m_metal_session.reset();
+		}
+		return tick;
+	}
+#endif
 
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;

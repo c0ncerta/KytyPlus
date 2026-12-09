@@ -8,8 +8,12 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -101,6 +105,8 @@ public:
 	KYTY_CLASS_NO_COPY(CommandBuffer);
 
 	[[nodiscard]] bool IsInvalid() const;
+	[[nodiscard]] bool IsRendering() const noexcept { return m_rendering; }
+	[[nodiscard]] const RenderState& CurrentRenderState() const noexcept { return m_render_state; }
 
 	void SetDebugInfo(uint32_t op, uint64_t submit_id, uint32_t arg0 = 0, uint32_t arg1 = 0,
 	                  uint32_t arg2 = 0, uint32_t arg3 = 0, uint64_t arg4 = 0);
@@ -108,6 +114,11 @@ public:
 	void EndRendering() const;
 
 	[[nodiscard]] vk::CommandBuffer Handle() const;
+#if defined(__APPLE__)
+	[[nodiscard]] MetalCommandSession* MetalSession() const noexcept {
+		return m_metal_session.get();
+	}
+#endif
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] CommandScheduler& GetScheduler() const noexcept { return m_scheduler; }
@@ -130,6 +141,9 @@ private:
 	GraphicContext&     m_graphics;
 	CommandScheduler&   m_scheduler;
 	vk::CommandBuffer   m_buffer          = nullptr;
+#if defined(__APPLE__)
+	mutable std::unique_ptr<MetalCommandSession> m_metal_session;
+#endif
 	uint32_t            m_debug_op        = 0;
 	uint64_t            m_debug_submit_id = 0;
 	uint32_t            m_debug_arg0      = 0;
@@ -163,6 +177,11 @@ public:
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
+#if defined(__APPLE__)
+	void CommitMetalGraphicsBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
+	                                 MetalCommandSession& session);
+	void UpdateMetalGraphicsPushDrawData(std::span<const uint32_t> draw_dwords);
+#endif
 
 private:
 	void DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args);
@@ -215,6 +234,20 @@ private:
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
+#if defined(__APPLE__)
+	struct MetalPendingStage {
+		const MetalAbiTranslatedShader*      shader = nullptr;
+		std::vector<MetalArgumentBufferItem> items;
+		std::vector<uint32_t>                buffer_sizes;
+		std::vector<void*>                   readonly_resources;
+		std::vector<void*>                   writable_resources;
+	};
+	std::vector<MetalPendingStage>       m_metal_pending_stages;
+	std::vector<MetalArgumentBufferItem> m_metal_arg_items_scratch;
+	ShaderRecompiler::IR::PushData   m_metal_pending_push_data {};
+	bool                             m_metal_has_push_data = false;
+	std::vector<void*>               m_metal_bda_scratch;
+#endif
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;

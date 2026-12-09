@@ -11,6 +11,9 @@ class Presenter;
 [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
 void                     WindowRun();
 void                     WindowShutdown();
+#if defined(__APPLE__)
+[[nodiscard]] bool       WindowMetalSmoke(uint32_t width, uint32_t height, uint32_t frames);
+#endif
 
 } // namespace Libs::Graphics
 

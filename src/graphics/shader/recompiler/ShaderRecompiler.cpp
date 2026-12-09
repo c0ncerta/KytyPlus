@@ -20,7 +20,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <span>
@@ -484,15 +486,22 @@ Decoder::Program DecodeFusedProgram(std::span<const uint32_t> front, std::span<c
 void PrepareCallTarget(ShaderSource& source, const CompileOptions& options) {
 	using namespace IR;
 	for (uint32_t i = 0; i < source.decoded.instructions.size(); ++i) {
-		if (source.decoded.instructions[i].opcode != Decoder::Opcode::S_SWAPPC_B64) continue;
-		EXIT_NOT_IMPLEMENTED(source.call.has_value() || options.stage != ShaderType::Compute);
-		source.call = ShaderSource::Call {.instruction = i};
+		const auto& inst = source.decoded.instructions[i];
+		if (inst.opcode != Decoder::Opcode::S_SWAPPC_B64) continue;
+		if (options.stage != ShaderType::Compute) {
+			LOGF("%s unsupported S_SWAPPC_B64: stage=%s hash=0x%016" PRIx64
+			     " pc=0x%08" PRIx32 " duplicate=%u insns=%zu\n%s",
+			     GetDumpLabel(options), StageName(options.stage), options.shader_hash, inst.pc,
+			     source.calls.empty() ? 0u : 1u, source.decoded.instructions.size(),
+			     Decoder::ProgramToString(source.decoded).c_str());
+			EXIT("unsupported S_SWAPPC_B64: stage=%s hash=0x%016" PRIx64
+			     " pc=0x%08" PRIx32 " duplicate=%u\n",
+			     StageName(options.stage), options.shader_hash, inst.pc,
+			     source.calls.empty() ? 0u : 1u);
+		}
+		source.calls.push_back(ShaderSource::Call {.instruction = i});
 	}
-	EXIT_IF(options.input_info.compute == nullptr);
-	const auto& call = source.decoded.instructions[source.call->instruction];
-	EXIT_NOT_IMPLEMENTED(call.src0.kind != Decoder::OperandKind::Sgpr ||
-	                     call.dst.kind != Decoder::OperandKind::Sgpr ||
-	                     call.src0.reg != call.dst.reg || call.dst.reg >= 105u);
+	EXIT_IF(source.calls.empty() || options.input_info.compute == nullptr);
 	const auto graph = CFG::BuildGraph(source.decoded);
 	Program query;
 	query.stage = options.stage;
@@ -501,10 +510,22 @@ void PrepareCallTarget(ShaderSource& source, const CompileOptions& options) {
 	query.wave_size = options.wave_size;
 	auto& block = *query.block_storage.emplace_back(std::make_unique<Block>());
 	query.blocks.push_back(&block);
-	struct Producer { bool ready = false; std::map<uint32_t, Value> values; };
+	struct Producer {
+		bool ready = false;
+		std::map<uint32_t, Value> values;
+		std::vector<std::pair<uint32_t, uint32_t>> crossed_dependencies;
+	};
 	std::map<uint32_t, Producer> producers;
-	std::function<Value(uint32_t, uint32_t)> Register;
-	std::function<Value(uint32_t, Value)> Resolve = [&](uint32_t before, Value value) -> Value {
+	const auto append_crossed = [](std::vector<std::pair<uint32_t, uint32_t>>& dst,
+	                               const std::vector<std::pair<uint32_t, uint32_t>>& src) {
+		for (const auto& dep: src) {
+			if (std::ranges::find(dst, dep) == dst.end()) dst.push_back(dep);
+		}
+	};
+	std::function<Value(uint32_t, uint32_t, std::vector<std::pair<uint32_t, uint32_t>>&)> Register;
+	std::function<Value(uint32_t, Value, std::vector<std::pair<uint32_t, uint32_t>>&)> Resolve =
+	    [&](uint32_t before, Value value,
+	        std::vector<std::pair<uint32_t, uint32_t>>& crossed_out) -> Value {
 		value = value.Resolve();
 		auto* inst = value.TryInstruction();
 		if (inst == nullptr) return value;
@@ -516,15 +537,22 @@ void PrepareCallTarget(ShaderSource& source, const CompileOptions& options) {
 			default: break;
 		}
 		if (code != UINT32_MAX) {
-			const auto result = Register(before, code);
+			const auto result = Register(before, code, crossed_out);
 			inst->ReplaceUsesWith(result);
 			return result;
 		}
-		for (size_t i = 0; i < inst->NumArgs(); ++i) inst->SetArg(i, Resolve(before, inst->Arg(i)));
+		for (size_t i = 0; i < inst->NumArgs(); ++i)
+			inst->SetArg(i, Resolve(before, inst->Arg(i), crossed_out));
 		return value;
 	};
-	Register = [&](uint32_t before, uint32_t code) -> Value {
-		const auto index = CFG::FindScalarDefinition(source.decoded, graph, before, code);
+	Register = [&](uint32_t before, uint32_t code,
+	               std::vector<std::pair<uint32_t, uint32_t>>& crossed_out) -> Value {
+		std::vector<uint32_t> crossed_swaps;
+		const auto index = CFG::FindScalarDefinition(source.decoded, graph, before, code, &crossed_swaps);
+		for (const auto swap_inst: crossed_swaps) {
+			const std::pair<uint32_t, uint32_t> dep {swap_inst, code};
+			if (std::ranges::find(crossed_out, dep) == crossed_out.end()) crossed_out.push_back(dep);
+		}
 		if (index == UINT32_MAX) {
 			EXIT_IF(code < query.user_data_base || code - query.user_data_base >= query.user_data_count);
 			return IREmitter(&block).GetUserData(static_cast<ScalarReg>(code));
@@ -549,26 +577,37 @@ void PrepareCallTarget(ShaderSource& source, const CompileOptions& options) {
 				}
 				if (destination != UINT32_MAX) producer.values.insert_or_assign(destination, value);
 			}
-			for (auto& [destination, value]: producer.values) value = Resolve(index, value);
+			for (auto& [destination, value]: producer.values)
+				value = Resolve(index, value, producer.crossed_dependencies);
 			for (auto& inst: translated) inst.SetParent(&block);
 			block.Instructions().splice(block.end(), translated.Instructions());
 			producer.ready = true;
 		}
 		EXIT_IF(!producer.ready || !producer.values.contains(code));
+		append_crossed(crossed_out, producer.crossed_dependencies);
 		return producer.values.at(code).Resolve();
 	};
-	for (uint32_t i = 0; i < 2u; ++i) {
-		const auto value = Register(source.call->instruction, call.src0.reg + i);
-		EXIT_IF(!ValidateRuntimeValue(query, value, RuntimeValueType::Integer));
-		auto& root = query.value_storage.emplace_back(ValueOpcode::ReferenceU32);
-		root.SetArg(0, value);
-		source.call->target[i] = Value(&root);
+	for (auto& entry_call: source.calls) {
+		const auto& call = source.decoded.instructions[entry_call.instruction];
+		EXIT_NOT_IMPLEMENTED(call.src0.kind != Decoder::OperandKind::Sgpr ||
+		                     call.dst.kind != Decoder::OperandKind::Sgpr ||
+		                     call.src0.reg != call.dst.reg || call.dst.reg >= 105u);
+		for (uint32_t i = 0; i < 2u; ++i) {
+			const auto value = Register(entry_call.instruction, call.src0.reg + i,
+			                            entry_call.crossed_dependencies);
+			EXIT_IF(!ValidateRuntimeValue(query, value, RuntimeValueType::Integer));
+			auto& root = query.value_storage.emplace_back(ValueOpcode::ReferenceU32);
+			root.SetArg(0, value);
+			entry_call.target[i] = Value(&root);
+		}
 	}
 	RewriteToSsa(query.blocks);
 	ConstantPropagationPass(query.blocks, query.wave_size);
 	RemoveIdentities(query);
 	EliminateDeadCode(query.blocks);
-	for (auto& value: source.call->target) value = value.Instruction()->Arg(0).Resolve();
+	for (auto& entry_call: source.calls) {
+		for (auto& value: entry_call.target) value = value.Instruction()->Arg(0).Resolve();
+	}
 	query.value_storage.clear();
 	for (auto& inst: block) {
 		inst.SetParent(nullptr);
@@ -577,6 +616,78 @@ void PrepareCallTarget(ShaderSource& source, const CompileOptions& options) {
 	}
 	query.value_storage.splice(query.value_storage.end(), block.Instructions());
 	source.call_targets = std::move(static_cast<ResourcePlan&>(query));
+}
+
+struct DecodedLeaf {
+	std::vector<uint32_t> raw;
+	std::vector<Decoder::Instruction> instructions;
+	std::vector<bool> returns;
+};
+
+DecodedLeaf DecodeLeafFunction(const IR::SrtRuntime& runtime, uint64_t address, uint32_t call_pc) {
+	constexpr uint32_t kMaxLeafWords = 1024u;
+	DecodedLeaf leaf;
+	uint32_t max_branch_end = 0;
+	for (uint32_t index = 0;;) {
+		// Guard against runaway reads if guest memory lacks a terminating S_SETPC_B64.
+		EXIT_IF(index >= kMaxLeafWords ||
+		        address > UINT64_MAX - (uint64_t {index} + 2u) * sizeof(uint32_t));
+		std::array<uint32_t, Decoder::MaxInstructionRawWords> words {};
+		if (!runtime.read_memory(runtime.userdata, address + uint64_t {index} * sizeof(uint32_t),
+		                         std::span(words).first(1)))
+			EXIT("shader call at pc 0x%08x cannot read leaf code", call_pc);
+		const auto family = Decoder::GetInstructionFamily(words[0]);
+		const bool needs_second_word = (words[0] >> 30u) == 3u ||
+		    ((family == Decoder::Family::VOP1 || family == Decoder::Family::VOP2 ||
+		      family == Decoder::Family::VOPC) &&
+		     ((words[0] & 0x1ffu) == 234u || (words[0] & 0x1ffu) == 249u ||
+		      (words[0] & 0x1ffu) == 250u));
+		uint32_t read_words = 1u;
+		if (needs_second_word) {
+			if (!runtime.read_memory(runtime.userdata,
+			                         address + uint64_t {index + 1u} * sizeof(uint32_t),
+			                         std::span(words).subspan(1, 1)))
+				EXIT("shader call at pc 0x%08x cannot read leaf code", call_pc);
+			read_words = 2u;
+		}
+		Decoder::Instruction inst;
+		Decoder::DecodeInstruction(words, 0u, inst);
+		while (inst.word_count > read_words) {
+			EXIT_IF(inst.word_count > words.size() ||
+			        address > UINT64_MAX - (uint64_t {index} + inst.word_count) * sizeof(uint32_t));
+			const uint32_t extra = inst.word_count - read_words;
+			if (!runtime.read_memory(runtime.userdata,
+			                         address + uint64_t {index + read_words} * sizeof(uint32_t),
+			                         std::span(words).subspan(read_words, extra)))
+				EXIT("shader call at pc 0x%08x cannot read leaf literal", call_pc);
+			read_words = inst.word_count;
+			inst = {};
+			Decoder::DecodeInstruction(words, 0u, inst);
+		}
+		inst.pc = index * sizeof(uint32_t);
+		if (Decoder::IsDirectBranch(inst.opcode)) {
+			inst.branch_target += inst.pc;
+			if (inst.branch_target > inst.pc && inst.branch_target <= kMaxLeafWords * sizeof(uint32_t)) {
+				max_branch_end = std::max(max_branch_end,
+				                          static_cast<uint32_t>(inst.branch_target + sizeof(uint32_t)));
+			}
+		}
+		leaf.raw.insert(leaf.raw.end(), inst.raw, inst.raw + inst.word_count);
+		index += inst.word_count;
+		EXIT_NOT_IMPLEMENTED(inst.opcode == Decoder::Opcode::S_SWAPPC_B64 ||
+		                     inst.opcode == Decoder::Opcode::S_GETPC_B64 ||
+		                     inst.opcode == Decoder::Opcode::S_ENDPGM);
+		const bool is_return = inst.opcode == Decoder::Opcode::S_SETPC_B64;
+		leaf.instructions.push_back(std::move(inst));
+		leaf.returns.push_back(is_return);
+		if (is_return && index * sizeof(uint32_t) >= max_branch_end) break;
+	}
+	const auto leaf_end = static_cast<uint32_t>(leaf.raw.size() * sizeof(uint32_t));
+	for (size_t i = 0; i < leaf.instructions.size(); ++i) {
+		if (!leaf.returns[i] && Decoder::IsDirectBranch(leaf.instructions[i].opcode))
+			EXIT_IF(leaf.instructions[i].branch_target >= leaf_end);
+	}
+	return leaf;
 }
 
 } // namespace
@@ -603,88 +714,136 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 }
 
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime) {
+	EXIT_IF(source.calls.empty());
 	auto& reads = source.reads;
 	reads.clear();
 	IR::SrtReadCapture capture(runtime, reads);
 	const auto clean = IR::CleanRuntime(capture.ObservedRuntime());
 	IR::SrtWalker walker(source.call_targets, clean);
-	uint32_t low = 0, high = 0;
-	const auto& call = source.decoded.instructions[source.call->instruction];
-	if (!walker.Evaluate(source.call->target[0], low) || !walker.Evaluate(source.call->target[1], high))
-		EXIT("shader call at pc 0x%08x has an unavailable scalar target", call.pc);
-	// SWAPPC reads the old aliased pair and ignores the target's low two bits.
-	const auto address = ((uint64_t {high} << 32u) | low) & ~uint64_t {3};
-	EXIT_IF(address == 0u);
+	std::vector<uint64_t> addresses(source.calls.size());
+	for (size_t k = 0; k < source.calls.size(); ++k) {
+		uint32_t low = 0, high = 0;
+		const auto& call = source.decoded.instructions[source.calls[k].instruction];
+		if (!walker.Evaluate(source.calls[k].target[0], low) ||
+		    !walker.Evaluate(source.calls[k].target[1], high))
+			EXIT("shader call at pc 0x%08x has an unavailable scalar target", call.pc);
+		// SWAPPC reads the old aliased pair and ignores the target's low two bits.
+		const auto address = ((uint64_t {high} << 32u) | low) & ~uint64_t {3};
+		EXIT_IF(address == 0u);
+		addresses[k] = address;
+	}
 	const auto query_reads = reads.size();
-	if (source.linked) {
+	if (source.linked && source.linked->leaves.size() == source.calls.size()) {
 		auto& linked = *source.linked;
-		const auto function = std::span(linked.code).subspan(source.code.size());
-		if (clean.read_memory(clean.userdata, address, linked.observed_function) &&
-		    std::ranges::equal(function, linked.observed_function)) {
-			return linked.decoded;
+		bool all_match = true;
+		std::map<uint64_t, std::span<const uint32_t>> verified_unique;
+		for (size_t k = 0; k < source.calls.size(); ++k) {
+			const auto& span = linked.leaves[k];
+			const auto expected = std::span(linked.code).subspan(span.code_offset, span.word_count);
+			const auto existing = verified_unique.find(addresses[k]);
+			if (existing != verified_unique.end()) {
+				if (!std::ranges::equal(expected, existing->second)) {
+					all_match = false;
+					break;
+				}
+				continue;
+			}
+			if (span.word_count > linked.observed_function.size()) {
+				all_match = false;
+				break;
+			}
+			const auto observed = std::span(linked.observed_function).first(span.word_count);
+			if (!clean.read_memory(clean.userdata, addresses[k], observed) ||
+			    !std::ranges::equal(expected, observed)) {
+				all_match = false;
+				break;
+			}
+			verified_unique.emplace(addresses[k], expected);
 		}
+		if (all_match) return linked.decoded;
 		reads.resize(query_reads);
 	}
-	ShaderSource::Linked linked {.code = source.code,
-	                             .decoded = source.decoded};
+
+	std::map<uint64_t, DecodedLeaf> decoded_leaves;
+	std::vector<uint64_t> leaf_read_order;
+	for (size_t k = 0; k < source.calls.size(); ++k) {
+		if (decoded_leaves.contains(addresses[k])) continue;
+		const auto& call = source.decoded.instructions[source.calls[k].instruction];
+		decoded_leaves.emplace(addresses[k], DecodeLeafFunction(clean, addresses[k], call.pc));
+		leaf_read_order.push_back(addresses[k]);
+	}
+
+	for (size_t k = 0; k < source.calls.size(); ++k) {
+		const auto& caller = source.calls[k];
+		const auto& call = source.decoded.instructions[caller.instruction];
+		const auto& leaf = decoded_leaves.at(addresses[k]);
+		for (size_t i = 0; i < leaf.instructions.size(); ++i) {
+			const auto& inst = leaf.instructions[i];
+			EXIT_IF(CFG::MayWriteScalarRegister(inst, call.dst.reg) ||
+			        CFG::MayWriteScalarRegister(inst, call.dst.reg + 1u));
+			if (leaf.returns[i]) {
+				EXIT_NOT_IMPLEMENTED(inst.src0.kind != Decoder::OperandKind::Sgpr ||
+				                     inst.src0.reg != call.dst.reg);
+			}
+		}
+		for (const auto& [crossed_inst, sgpr_code]: caller.crossed_dependencies) {
+			const auto found_call = std::ranges::find_if(source.calls, [crossed_inst](const auto& entry) {
+				return entry.instruction == crossed_inst;
+			});
+			EXIT_IF(found_call == source.calls.end());
+			const size_t crossed_index = static_cast<size_t>(found_call - source.calls.begin());
+			const auto& crossed_leaf = decoded_leaves.at(addresses[crossed_index]);
+			for (const auto& inst: crossed_leaf.instructions) {
+				if (CFG::MayWriteScalarRegister(inst, sgpr_code)) {
+					EXIT("shader call at pc 0x%08x depends on scalar register s%u modified by call at pc 0x%08x",
+					     call.pc, sgpr_code, source.decoded.instructions[crossed_inst].pc);
+				}
+			}
+		}
+	}
+
+	ShaderSource::Linked linked {.code = source.code, .decoded = source.decoded};
 	const auto& last = source.decoded.instructions.back();
 	EXIT_NOT_IMPLEMENTED(last.opcode != Decoder::Opcode::S_ENDPGM);
-	// Keep the caller's data/footer bytes at their native offsets. The leaf's virtual CFG
-	// PCs follow decoded instructions; its physical code is independently read and owned.
-	const auto function_pc = last.pc + last.word_count * sizeof(uint32_t);
-	for (uint32_t index = 0;;) {
-		// The observed queue helper is a scalar leaf. Scalar encodings need at most one literal.
-		EXIT_IF(index >= 64u || address > UINT64_MAX - (uint64_t {index} + 2u) * sizeof(uint32_t));
-		std::array<uint32_t, 2> words {};
-		if (!clean.read_memory(clean.userdata, address + uint64_t {index} * sizeof(uint32_t),
-		                       std::span(words).first(1)))
-			EXIT("shader call at pc 0x%08x cannot read leaf code", call.pc);
-		const auto family = Decoder::GetInstructionFamily(words[0]);
-		EXIT_NOT_IMPLEMENTED(family != Decoder::Family::SOP1 && family != Decoder::Family::SOP2 &&
-		                     family != Decoder::Family::SOPC && family != Decoder::Family::SOPK &&
-		                     family != Decoder::Family::SOPP);
-		Decoder::Instruction inst;
-		Decoder::DecodeInstruction(words, 0u, inst);
-		if (inst.word_count == 2u) {
-			if (!clean.read_memory(clean.userdata, address + uint64_t {index + 1u} * sizeof(uint32_t),
-			                       std::span(words).last(1)))
-				EXIT("shader call at pc 0x%08x cannot read leaf literal", call.pc);
-			inst = {};
-			Decoder::DecodeInstruction(words, 0u, inst);
+	// Keep the caller's data/footer bytes at their native offsets. Each cloned leaf gets unique
+	// virtual CFG PCs after preceding blocks while physical code reads are deduplicated per address.
+	uint32_t next_function_pc = last.pc + last.word_count * sizeof(uint32_t);
+	uint32_t max_leaf_words = 0;
+	linked.leaves.reserve(source.calls.size());
+	for (size_t k = 0; k < source.calls.size(); ++k) {
+		const auto& call = source.decoded.instructions[source.calls[k].instruction];
+		const auto& leaf = decoded_leaves.at(addresses[k]);
+		const uint32_t function_pc = next_function_pc;
+		const uint32_t code_offset = static_cast<uint32_t>(linked.code.size());
+		const uint32_t word_count = static_cast<uint32_t>(leaf.raw.size());
+		linked.code.insert(linked.code.end(), leaf.raw.begin(), leaf.raw.end());
+		linked.leaves.push_back({.code_offset = code_offset, .word_count = word_count});
+		max_leaf_words = std::max(max_leaf_words, word_count);
+
+		const uint32_t return_pc = call.pc + call.word_count * sizeof(uint32_t);
+		for (size_t i = 0; i < leaf.instructions.size(); ++i) {
+			auto inst = leaf.instructions[i];
+			if (leaf.returns[i]) {
+				inst.opcode = Decoder::Opcode::S_BRANCH;
+				inst.branch_target = return_pc;
+			} else if (Decoder::IsDirectBranch(inst.opcode)) {
+				EXIT_IF(inst.branch_target > UINT32_MAX - function_pc);
+				inst.branch_target += function_pc;
+			}
+			EXIT_IF(inst.pc > UINT32_MAX - function_pc);
+			inst.pc += function_pc;
+			linked.decoded.instructions.push_back(std::move(inst));
 		}
-		inst.pc = index * sizeof(uint32_t);
-		if (Decoder::IsDirectBranch(inst.opcode)) inst.branch_target += inst.pc;
-		linked.code.insert(linked.code.end(), inst.raw, inst.raw + inst.word_count);
-		index += inst.word_count;
-		EXIT_NOT_IMPLEMENTED(inst.opcode == Decoder::Opcode::S_SWAPPC_B64 ||
-		                     inst.opcode == Decoder::Opcode::S_GETPC_B64 ||
-		                     inst.opcode == Decoder::Opcode::S_ENDPGM);
-		EXIT_IF(CFG::MayWriteScalarRegister(inst, call.dst.reg) || CFG::MayWriteScalarRegister(inst, call.dst.reg + 1u));
-		const bool returns = inst.opcode == Decoder::Opcode::S_SETPC_B64;
-		if (returns) {
-			EXIT_NOT_IMPLEMENTED(inst.src0.kind != Decoder::OperandKind::Sgpr || inst.src0.reg != call.dst.reg);
-			inst.opcode = Decoder::Opcode::S_BRANCH;
-			inst.branch_target = call.pc + call.word_count * sizeof(uint32_t);
-		} else if (Decoder::IsDirectBranch(inst.opcode)) {
-			EXIT_IF(inst.branch_target > UINT32_MAX - function_pc);
-			inst.branch_target += function_pc;
-		}
-		inst.pc += function_pc;
-		linked.decoded.instructions.push_back(std::move(inst));
-		if (returns) break;
-	}
-	const auto function_end = linked.decoded.instructions.back().pc +
-	                          linked.decoded.instructions.back().word_count * sizeof(uint32_t);
-	for (size_t i = source.decoded.instructions.size(); i + 1u < linked.decoded.instructions.size(); ++i) {
-		const auto& inst = linked.decoded.instructions[i];
-		if (Decoder::IsDirectBranch(inst.opcode))
-			EXIT_IF(inst.branch_target < function_pc || inst.branch_target >= function_end);
+		const auto& leaf_back = linked.decoded.instructions.back();
+		next_function_pc = leaf_back.pc + leaf_back.word_count * sizeof(uint32_t);
+		linked.decoded.instructions[source.calls[k].instruction].branch_target = function_pc;
 	}
 	reads.resize(query_reads);
-	reads.emplace_back(address, (linked.code.size() - source.code.size()) * sizeof(uint32_t));
-	linked.decoded.instructions[source.call->instruction].branch_target = function_pc;
+	for (const auto leaf_address: leaf_read_order) {
+		reads.emplace_back(leaf_address, decoded_leaves.at(leaf_address).raw.size() * sizeof(uint32_t));
+	}
 	linked.decoded.code = linked.code;
-	linked.observed_function.resize(linked.code.size() - source.code.size());
+	linked.observed_function.resize(max_leaf_words);
 	source.linked = std::move(linked);
 	++source.revision;
 	return source.linked->decoded;
@@ -795,6 +954,8 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		IR::EliminateDeadCode(ir.blocks);
 	};
 	simplify();
+	IR::PromoteVectorBankToSsa(ir);
+	simplify();
 	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
 	if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
 		LOGF("%s read-lane elimination: reads=%" PRIu32 " reductions=%" PRIu32 "\n",
@@ -815,6 +976,21 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		if (options.early_dump) {
 			LOGF("%s native IR before resource tracking:\n%s", GetDumpLabel(options),
 			     MakeIrDump(cfg_dump, ir).c_str());
+		}
+	}
+	if (options.shader_hash == 0x95478c6c2e43c364ull ||
+	    options.shader_hash == 0x87bd2a707c9f50ceull) {
+		std::error_code ec;
+		std::filesystem::create_directories("_TargetDump", ec);
+		{
+			std::ofstream isa_out(fmt::format("_TargetDump/{:016x}.isa", options.shader_hash),
+			                      std::ios::binary);
+			isa_out << Decoder::ProgramToString(decoded);
+		}
+		{
+			std::ofstream ir_out(fmt::format("_TargetDump/{:016x}.ir", options.shader_hash),
+			                     std::ios::binary);
+			ir_out << MakeIrDump(cfg_dump.empty() ? CFG::GraphToString(cfg) : cfg_dump, ir);
 		}
 	}
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
@@ -874,7 +1050,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	IR::RemoveIdentities(ir);
 	IR::EliminateDeadCode(ir.blocks);
 
-	IR::CollectShaderInfo(ir, options.input_info);
+	IR::CollectShaderInfo(ir, options.input_info, options.split_per_vertex_inputs);
 	std::string ir_dump;
 	if (options.dump_ir) {
 		ir_dump = MakeIrDump(translated.cfg_dump, ir);
@@ -886,7 +1062,9 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " SPIR-V EmitProgram\n",
 	     GetDumpLabel(options), StageName(ir.stage), ir.shader_hash);
 	auto spirv = Spirv::EmitProgram(ir, options.input_info, push_data_start_dword,
-	                                options.maintenance8_enabled, options.emit_debug_info);
+	                                options.maintenance8_enabled, options.emit_debug_info,
+	                                options.split_per_vertex_inputs, options.scalar_graphics_subgroups,
+	                                options.emulate_int64_atomics);
 	LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " SPIR-V EmitProgram words=%" PRIu64
 	     " elapsed_ms=%" PRIu64 "\n",
 	     GetDumpLabel(options), StageName(ir.stage), ir.shader_hash,

@@ -82,17 +82,26 @@ struct MemoryInfo {
 	bool                    coherent                                              = false;
 	bool                    planning_only                                         = false;
 
-	[[nodiscard]] bool SupportsIndirectBufferLoad(ValueOpcode opcode) const {
+	[[nodiscard]] bool SupportsIndirectBufferAccess(ValueOpcode opcode) const {
+		if (data_bits == 8u) {
+			return !typed && !formatted &&
+			       (opcode == ValueOpcode::LoadBufferU8 || opcode == ValueOpcode::StoreBufferU8);
+		}
+		if (data_bits == 16u) {
+			return !typed && !formatted &&
+			       (opcode == ValueOpcode::LoadBufferU16 || opcode == ValueOpcode::StoreBufferU16);
+		}
+		if (data_bits != 32u) return false;
+		if (formatted) {
+			return opcode == ValueOpcode::LoadBufferU32 || opcode == ValueOpcode::LoadBufferU32x2 ||
+			       opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4;
+		}
 		if (typed) return false;
-		if (data_bits == 8u) return !formatted && opcode == ValueOpcode::LoadBufferU8;
-		if (data_bits == 16u) return !formatted && opcode == ValueOpcode::LoadBufferU16;
-		return data_bits == 32u &&
-		       (formatted ? opcode == ValueOpcode::LoadBufferU32
-		                  : opcode == ValueOpcode::ReadConstBuffer ||
-		                        opcode == ValueOpcode::LoadBufferU32 ||
-		                        opcode == ValueOpcode::LoadBufferU32x2 ||
-		                        opcode == ValueOpcode::LoadBufferU32x3 ||
-		                        opcode == ValueOpcode::LoadBufferU32x4);
+		return opcode == ValueOpcode::ReadConstBuffer || opcode == ValueOpcode::LoadBufferU32 ||
+		       opcode == ValueOpcode::LoadBufferU32x2 || opcode == ValueOpcode::LoadBufferU32x3 ||
+		       opcode == ValueOpcode::LoadBufferU32x4 || opcode == ValueOpcode::StoreBufferU32 ||
+		       opcode == ValueOpcode::StoreBufferU32x2 || opcode == ValueOpcode::StoreBufferU32x3 ||
+		       opcode == ValueOpcode::StoreBufferU32x4;
 	}
 
 	bool operator==(const MemoryInfo& other) const = default;
@@ -166,6 +175,7 @@ struct ImageResource {
 	uint32_t                      indirect_root     = NoIndirectImage;
 	uint32_t                      indirect_mapping_offset   = 0;
 	uint32_t                      indirect_search_iterations = 0;
+	bool                          indirect_packed_bindings = false;
 	std::vector<uint32_t>         indirect_resources;
 
 	bool operator==(const ImageResource& other) const = default;
@@ -311,7 +321,8 @@ struct StageInput {
 	uint32_t       location        = 0;
 	uint32_t       component_count = 1;
 	std::string    debug_name;
-	bool           per_vertex = false;
+	bool           per_vertex      = false;
+	uint8_t        f16_half_mask   = 0;
 
 	bool operator==(const StageInput& other) const = default;
 };
@@ -461,6 +472,13 @@ DescriptorBindingForImage(const ImageResource& image) {
 		default: return std::nullopt;
 	}
 	return static_cast<DescriptorBindingKind>(base + dimension);
+}
+
+[[nodiscard]] constexpr uint32_t QuantizeImageDescriptorCount(uint32_t count) {
+	if (count <= 64u) return count;
+	if (count <= 1024u) return (count + 255u) & ~255u;
+	if (count <= 4096u) return (count + 1023u) & ~1023u;
+	return (count + 8191u) & ~8191u;
 }
 
 struct Bindings {
@@ -700,6 +718,7 @@ struct Program: ResourcePlan {
 	BlockList                           blocks;
 	uint32_t                      wave_size      = 64;
 	uint32_t                      scratch_dwords = 0;
+	uint32_t                      vector_bank_dwords = 0;
 	bool                          dispatcher_fallback = false;
 	CFG::FailureKind              cfg_failure_kind    = CFG::FailureKind::None;
 	std::string                   fallback_reason;

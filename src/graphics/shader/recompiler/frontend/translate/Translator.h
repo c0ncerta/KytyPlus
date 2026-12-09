@@ -10,9 +10,13 @@ namespace Libs::Graphics::ShaderRecompiler::Frontend {
 class Translator {
 public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
-	           bool flush_f32_inputs, bool graphics_compute)
+	           bool flush_f32_inputs, bool graphics_compute, bool use_vector_bank = false,
+	           uint32_t vector_bank_base = 0,
+	           uint32_t vector_bank_ssa_limit = IR::NumVectorRegs)
 	    : program(program), ir(block), current_vector_limit(vector_limit),
-	      flush_f32_inputs(flush_f32_inputs), graphics_compute(graphics_compute) {}
+	      vector_bank_base(vector_bank_base), vector_bank_ssa_limit(vector_bank_ssa_limit),
+	      use_vector_bank(use_vector_bank), flush_f32_inputs(flush_f32_inputs),
+	      graphics_compute(graphics_compute) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
@@ -27,6 +31,9 @@ private:
 	Decoder::Operand ScalarDestinationOperand(const Decoder::Operand& operand, uint32_t offset);
 	Decoder::Operand PlainOperand(const Decoder::Operand& operand);
 	std::array<IR::U32, 2> BallotMask(IR::U1 value);
+	IR::U32                ReadVectorReg(uint32_t reg);
+	void                   WriteVectorReg(uint32_t reg, IR::U32 value);
+	void                   InvalidateVectorBankCache(uint32_t from_reg);
 	IR::U32                ReadRawU32(const Decoder::Operand& operand);
 	IR::U32                ReadScalarCode(uint32_t code);
 	IR::U32                ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value);
@@ -250,6 +257,9 @@ private:
 	void V_INTERP_P1_F32();
 	void V_INTERP_P2_F32(const Decoder::Instruction& inst);
 	void V_INTERP_MOV_F32(const Decoder::Instruction& inst);
+	void V_INTERP_P1LL_F16();
+	void V_INTERP_P1LV_F16();
+	void V_INTERP_P2_F16(const Decoder::Instruction& inst);
 	void EXP(const Decoder::Instruction& inst);
 
 	void EmitScalar(const Decoder::Instruction& inst);
@@ -264,6 +274,10 @@ private:
 	Decoder::Opcode current_opcode       = Decoder::Opcode::UNKNOWN;
 	uint32_t        current_pc           = 0;
 	uint32_t        current_vector_limit = 1;
+	uint32_t        vector_bank_base = 0;
+	uint32_t        vector_bank_ssa_limit = IR::NumVectorRegs;
+	bool            use_vector_bank = false;
+	std::array<IR::Value, IR::NumVectorRegs> block_vector_cache {};
 	bool            flush_f32_inputs;
 	bool            graphics_compute;
 };

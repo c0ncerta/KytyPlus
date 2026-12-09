@@ -11,6 +11,11 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalRuntime.h"
+#include "graphics/metal/metalShaderAbi.h"
+#endif
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/fsr31Upscaler.h"
 #include "graphics/presentation/fsr31InputCapture.h"
@@ -20,14 +25,18 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 #include <vulkan/vk_platform.h>
 #include <vulkan/vulkan_format_traits.hpp>
@@ -51,6 +60,9 @@ struct Presenter::Frame {
 	vk::ImageView view         = nullptr;
 	uint64_t      present_tick = 0;
 	vk::Semaphore producer_semaphore = nullptr;
+#if defined(__APPLE__)
+	const MetalTimelineEvent* producer_metal_event = nullptr;
+#endif
 	uint64_t      producer_tick = 0;
 	bool          busy         = false;
 	bool          hdr          = false;
@@ -72,6 +84,14 @@ public:
 	~FramePool() {
 		m_scheduler.Wait(m_scheduler.CurrentTick() - 1);
 		for (auto& frame: m_frames) {
+#if defined(__APPLE__)
+			if (m_window.graphic_ctx.use_metal) {
+				if (frame->image.image != nullptr) {
+					m_window.graphic_ctx.DeleteImage(frame->image);
+				}
+				continue;
+			}
+#endif
 			m_window.graphic_ctx.device.destroyImageView(frame->view, nullptr);
 			if (frame->image.image != nullptr) {
 				m_window.graphic_ctx.DeleteImage(frame->image);
@@ -196,7 +216,12 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	}
 
 	if (dst.image != nullptr) {
-		graphics.device.destroyImageView(view, nullptr);
+#if defined(__APPLE__)
+		if (!graphics.use_metal)
+#endif
+		{
+			graphics.device.destroyImageView(view, nullptr);
+		}
 		view = nullptr;
 		graphics.DeleteImage(dst);
 	}
@@ -212,6 +237,11 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
 	               vk::ImageUsageFlagBits::eSampled;
+#if defined(__APPLE__)
+	if (graphics.use_metal) {
+		create.usage |= vk::ImageUsageFlagBits::eColorAttachment;
+	}
+#endif
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, dst)) {
@@ -258,8 +288,27 @@ void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout
 void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 	auto& scheduler = command_buffer.GetScheduler();
 	producer_semaphore = scheduler.GetMasterSemaphore().Handle();
+#if defined(__APPLE__)
+	producer_metal_event = scheduler.GetMasterSemaphore().MetalHandle();
+#endif
 	producer_tick = scheduler.CurrentTick();
 	command_buffer.EndRendering();
+#if defined(__APPLE__)
+	if (command_buffer.GetGraphics().use_metal) {
+		auto* session = command_buffer.MetalSession();
+		EXIT_IF(session == nullptr || source.backing.metal_texture == nullptr ||
+		        image.metal_texture == nullptr);
+		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
+		               {}, nullptr);
+		const uint32_t w = std::min(source.backing.extent.width, image.extent.width);
+		const uint32_t h = std::min(source.backing.extent.height, image.extent.height);
+		EXIT_IF(source.backing.layers != image.layers);
+		session->CopyTextureRegion(source.backing.metal_texture->NativeHandle(), 0, 0, 0, 0, 0,
+		                           image.metal_texture->NativeHandle(), 0, 0, 0, 0, 0, w, h, 1);
+		image.state.layout = vk::ImageLayout::eTransferDstOptimal;
+		return;
+	}
+#endif
 	auto command = command_buffer.Handle();
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
@@ -277,8 +326,23 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
 void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColorValue& color) {
 	auto& scheduler = command_buffer.GetScheduler();
 	producer_semaphore = scheduler.GetMasterSemaphore().Handle();
+#if defined(__APPLE__)
+	producer_metal_event = scheduler.GetMasterSemaphore().MetalHandle();
+#endif
 	producer_tick = scheduler.CurrentTick();
 	command_buffer.EndRendering();
+#if defined(__APPLE__)
+	if (command_buffer.GetGraphics().use_metal) {
+		auto* session = command_buffer.MetalSession();
+		EXIT_IF(session == nullptr || image.metal_texture == nullptr);
+		const double rgba[4] = {color.float32[0], color.float32[1], color.float32[2],
+		                        color.float32[3]};
+		session->ClearTextureColor(image.metal_texture->NativeHandle(), image.extent.width,
+		                           image.extent.height, 0, 1, 0, 1, false, rgba);
+		image.state.layout = vk::ImageLayout::eTransferDstOptimal;
+		return;
+	}
+#endif
 	auto command = command_buffer.Handle();
 	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
 	const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -290,6 +354,11 @@ public:
 	enum class Status : uint8_t { Success, Recreate, SurfaceLost };
 
 	Swapchain(WindowContext& window, uint32_t queue_index): m_window(window) {
+#if defined(__APPLE__)
+		if (window.graphic_ctx.use_metal) {
+			return;
+		}
+#endif
 		window.graphic_ctx.device.getQueue(window.graphic_ctx.queue_family, queue_index, &m_queue);
 		EXIT_IF(m_queue == nullptr);
 	}
@@ -319,6 +388,11 @@ public:
 	void FinishProbeSample(CommandScheduler& scheduler, uint64_t tick);
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
+#if defined(__APPLE__)
+		if (m_window.graphic_ctx.use_metal) {
+			return m_metal_image_count;
+		}
+#endif
 		return static_cast<uint32_t>(m_images.size());
 	}
 	[[nodiscard]] vk::Format Format() const noexcept { return m_format; }
@@ -384,6 +458,29 @@ private:
 	bool             m_probe_reading = false;
 	bool             m_probe_destination_supported = false;
 	void             ReleaseProbeBuffer();
+#if defined(__APPLE__)
+	uint32_t                                                   m_metal_image_count      = 0;
+	void*                                                      m_metal_drawable         = nullptr;
+	void*                                                      m_metal_drawable_texture = nullptr;
+	std::unique_ptr<MetalRenderPipeline>                       m_metal_blit_pipeline;
+	std::unique_ptr<MetalRenderPipeline>                       m_metal_overlay_pipeline;
+	std::unique_ptr<MetalSampler>                              m_metal_nearest_sampler;
+	std::unique_ptr<MetalSampler>                              m_metal_linear_sampler;
+	uint32_t                                                   m_metal_tex_slot         = 0;
+	uint32_t                                                   m_metal_sampler_slot     = 0;
+	uint32_t                                                   m_metal_push_slot        = 0;
+	bool                                                       m_metal_has_push_slot    = false;
+	std::array<std::pair<const MetalTimelineEvent*, uint64_t>, 2> m_metal_producers {};
+	std::unique_ptr<MetalBuffer>                               m_metal_probe_buffer;
+	void   CreateMetal();
+	void   DestroyMetal();
+	Status AcquireNextMetalImage(CommandScheduler& scheduler);
+	void   RecordPresentMetalCommands(CommandBuffer& command, Presenter::Frame* source,
+	                                  const Presenter::Layer& overlay, bool draw_system_overlay);
+	void   BeginProbeSampleMetal(MetalCommandSession& session, const Presenter::Frame* source);
+	void   ProbeDestinationMetal(MetalCommandSession& session);
+	void   FinishProbeSampleMetal(CommandScheduler& scheduler, uint64_t tick);
+#endif
 };
 
 struct Presenter::Impl {
@@ -396,13 +493,52 @@ struct Presenter::Impl {
 	}
 
 	void RecoverSwapchain(Swapchain::Status status) {
-		PRESENT_PROBE_LOG("Recovering Vulkan swapchain{}\n",
+		PRESENT_PROBE_LOG("Recovering {} swapchain{}\n",
+		                  window.graphic_ctx.use_metal ? "Metal" : "Vulkan",
 		                  status == Swapchain::Status::SurfaceLost ? " and surface" : "");
 		swapchain.Recreate(status == Swapchain::Status::SurfaceLost);
 		frames.SetFormat(swapchain.Format());
 	}
 
-	Image& ResolveSurface(const ImageInfo& info) {
+#if defined(__APPLE__) && defined(__x86_64__)
+	// In this build the SDR composition pass reads the game image but leaves both
+	// display buffers black on MoltenVK. Use the GPU-written source from this flip.
+	Image& ResolvePpsa38500SdrSurface(TextureCache& cache, Image& display, bool hdr) {
+		const auto& info = display.info;
+		if (hdr || (info.data.address != 0x8055c20000 && info.data.address != 0x8057c00000) ||
+		    info.extent.width != 3840 || info.extent.height != 2160 ||
+		    display.backing.format != vk::Format::eR8G8B8A8Unorm) return display;
+		if (!use_ppsa38500_source.has_value()) {
+			const auto* opt_in = std::getenv("KYTY_PPSA38500_MACOS_VIDEO");
+			std::string title, version;
+			use_ppsa38500_source = opt_in && std::strcmp(opt_in, "1") == 0 &&
+			                       Loader::SystemContentParamSfoGetString("TITLE_ID", &title) &&
+			                       Loader::SystemContentParamSfoGetString("APP_VER", &version) &&
+			                       title == "PPSA38500" && version == "01.002.001";
+		}
+		if (!*use_ppsa38500_source) return display;
+		const auto previous_flip = std::exchange(previous_display_tick, display.tick_accessed_last);
+		const auto candidate = cache.FindImageFromRange(0xfbdd080000, 1, true);
+		if (!candidate) return display;
+		auto& source = cache.GetImage(candidate);
+		if (source.info.data.address != 0xfbdd080000 || !source.usage.render_target ||
+		    source.info.extent != info.extent || source.info.samples != info.samples ||
+		    source.backing.format != display.backing.format || source.info.IsDepth() ||
+		    source.tick_accessed_last < previous_flip || source.tick_accessed_last > display.tick_accessed_last)
+			return display;
+		if (!reported_ppsa38500_source) {
+			PRESENT_PROBE_LOG("PPSA38500: showing the SDR composition source (01.002.001)\n");
+			reported_ppsa38500_source = true;
+		}
+		return source;
+	}
+
+	std::optional<bool> use_ppsa38500_source;
+	uint64_t            previous_display_tick = 0;
+	bool                reported_ppsa38500_source = false;
+#endif
+
+	Image& ResolveSurface(const ImageInfo& info, [[maybe_unused]] bool hdr) {
 		TextureCache::ImageDesc desc {};
 		desc.info                  = info;
 		desc.view_info.format      = info.pixel_format;
@@ -420,7 +556,11 @@ struct Presenter::Impl {
 		auto&      image      = cache.GetImage(image_id);
 		image.usage.video_out = true;
 		cache.UpdateImage(image_id);
+#if defined(__APPLE__) && defined(__x86_64__)
+		return ResolvePpsa38500SdrSurface(cache, image, hdr);
+#else
 		return image;
+#endif
 	}
 	void Present();
 
@@ -468,10 +608,17 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
 		}
 	}
 	EXIT("no supported UNORM swapchain format\n");
+	return {};
 }
 
 void Swapchain::Create() {
 	auto& graphics = m_window.graphic_ctx;
+#if defined(__APPLE__)
+	if (graphics.use_metal) {
+		CreateMetal();
+		return;
+	}
+#endif
 	EXIT_IF(graphics.device == nullptr);
 	EXIT_IF(m_window.surface == nullptr);
 
@@ -615,6 +762,12 @@ Swapchain::~Swapchain() {
 }
 
 void Swapchain::Destroy() {
+#if defined(__APPLE__)
+	if (m_window.graphic_ctx.use_metal) {
+		DestroyMetal();
+		return;
+	}
+#endif
 	if (m_handle == nullptr && m_image_acquired.empty() && m_render_complete.empty() &&
 	    m_image_views.empty()) {
 		return;
@@ -695,6 +848,11 @@ bool Swapchain::NeedsResize() const {
 }
 
 Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
+#if defined(__APPLE__)
+	if (m_window.graphic_ctx.use_metal) {
+		return AcquireNextMetalImage(scheduler);
+	}
+#endif
 	EXIT_IF(m_handle == nullptr || m_frame_index >= m_image_acquired.size());
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
@@ -727,6 +885,12 @@ bool Swapchain::PrepareSystemOverlay() {
 	if (m_system_overlay == nullptr) {
 		m_system_overlay = std::make_unique<SystemOverlay>(m_window.graphic_ctx);
 	}
+#if defined(__APPLE__)
+	if (m_window.graphic_ctx.use_metal) {
+		return m_system_overlay->PrepareFrame(m_extent, m_format, ImageCount(),
+		                                      m_metal_drawable_texture);
+	}
+#endif
 	return m_system_overlay->PrepareFrame(m_extent, m_format, ImageCount());
 }
 
@@ -861,6 +1025,12 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
 
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay) {
+#if defined(__APPLE__)
+	if (m_window.graphic_ctx.use_metal) {
+		RecordPresentMetalCommands(command, source, overlay, draw_system_overlay);
+		return;
+	}
+#endif
 	m_producers = {};
 	if (source != nullptr) {
 		m_producers[0] = {source->producer_semaphore, source->producer_tick};
@@ -1084,6 +1254,14 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 }
 
 uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+#if defined(__APPLE__)
+	if (m_window.graphic_ctx.use_metal) {
+		EXIT_IF(m_frame_index >= m_image_acquired_ticks.size());
+		const auto tick = scheduler.Submit({}, m_queue, QueueMutex());
+		m_image_acquired_ticks[m_frame_index] = tick;
+		return tick;
+	}
+#endif
 	EXIT_IF(m_frame_index >= m_image_acquired.size() || m_image_index >= m_render_complete.size());
 	SubmitInfo submit;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
@@ -1108,6 +1286,14 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 }
 
 Swapchain::Status Swapchain::Present() {
+#if defined(__APPLE__)
+	if (m_window.graphic_ctx.use_metal) {
+		MetalReleaseDrawable(&m_metal_drawable);
+		m_metal_drawable_texture = nullptr;
+		m_frame_index = (m_frame_index + 1u) % std::max(1u, m_metal_image_count);
+		return Status::Success;
+	}
+#endif
 	EXIT_IF(m_image_index >= m_render_complete.size());
 	const auto         ready = m_render_complete[m_image_index];
 	vk::PresentInfoKHR present {};
@@ -1283,6 +1469,12 @@ void Swapchain::ProbeDestination(vk::CommandBuffer command, vk::Image image,
 }
 
 void Swapchain::FinishProbeSample(CommandScheduler& scheduler, uint64_t tick) {
+#if defined(__APPLE__)
+	if (m_window.graphic_ctx.use_metal) {
+		FinishProbeSampleMetal(scheduler, tick);
+		return;
+	}
+#endif
 	if (!m_probe_reading) {
 		return;
 	}
@@ -1316,6 +1508,398 @@ void Swapchain::FinishProbeSample(CommandScheduler& scheduler, uint64_t tick) {
 	                  at(0), m_extent.width, m_extent.height, vk::to_string(m_format), dst.first,
 	                  m_probe_dst_size, dst.second, at(m_probe_dst_offset));
 }
+
+#if defined(__APPLE__)
+void Swapchain::CreateMetal() {
+	auto& graphics = m_window.graphic_ctx;
+	EXIT_IF(!graphics.use_metal || graphics.metal_device == nullptr ||
+	        m_window.metal_backend == nullptr);
+	void* layer = m_window.metal_backend->MetalLayerHandle();
+	EXIT_IF(layer == nullptr);
+
+	{
+		Common::LockGuard lock(m_window.mutex);
+		m_window_extent = {graphics.screen_width, graphics.screen_height};
+	}
+	EXIT_IF(m_window_extent.width == 0 || m_window_extent.height == 0);
+
+	uint32_t dw = 0;
+	uint32_t dh = 0;
+	MetalGetLayerDrawableSize(layer, &dw, &dh);
+	m_extent = {dw > 0 ? dw : m_window_extent.width, dh > 0 ? dh : m_window_extent.height};
+
+	m_hdr_supported               = false;
+	m_hdr_active                  = false;
+	m_format                      = vk::Format::eB8G8R8A8Unorm;
+	m_color_space                 = vk::ColorSpaceKHR::eSrgbNonlinear;
+	m_probe_destination_supported = true;
+
+	const auto present_mode = Config::GetPresentMode();
+	MetalSetLayerDisplaySync(layer, present_mode != Config::PresentMode::Immediate);
+
+	if (m_metal_blit_pipeline == nullptr || m_metal_overlay_pipeline == nullptr) {
+		MetalAbiOptions vs_opts {};
+		vs_opts.use_argument_buffers = false;
+		vs_opts.flip_vert_y          = true;
+		const auto vs = TranslateSpirvToMslWithAbi(GPU_BLIT_FS_TRIANGLE_SPV, vs_opts);
+
+		MetalAbiOptions fs_opts {};
+		fs_opts.use_argument_buffers = false;
+		const auto fs = TranslateSpirvToMslWithAbi(GPU_VIDEO_OUT_OVERLAY_SPV, fs_opts);
+		if (!vs.ok || !fs.ok) {
+			EXIT("Metal presentation shader translation failed: vs=%s fs=%s\n",
+			     vs.error.c_str(), fs.error.c_str());
+		}
+
+		m_metal_tex_slot      = 0;
+		m_metal_sampler_slot  = 0;
+		m_metal_push_slot     = fs.push_constant_slot;
+		m_metal_has_push_slot = fs.uses_push_constants;
+		for (const auto& b: fs.bindings) {
+			if (b.kind == MetalBindingKind::SampledImage ||
+			    b.kind == MetalBindingKind::SeparateImage) {
+				m_metal_tex_slot = b.msl_index;
+				if (b.kind == MetalBindingKind::SampledImage) {
+					m_metal_sampler_slot = b.msl_sampler_index;
+				}
+			} else if (b.kind == MetalBindingKind::SeparateSampler) {
+				m_metal_sampler_slot = b.msl_index;
+			}
+		}
+
+		const uint32_t mtl_format = MetalPixelFormatFromVk(m_format);
+		std::string    err;
+		MetalRenderPipelineDesc blit_desc {};
+		blit_desc.color_count          = 1;
+		blit_desc.color_formats[0]     = mtl_format;
+		blit_desc.color_write_masks[0] = 0xFu;
+		blit_desc.sample_count         = 1;
+		blit_desc.blend_enable[0]      = false;
+		blit_desc.label                = "SwapchainBlit";
+		m_metal_blit_pipeline =
+		    MetalRenderPipeline::Compile(graphics.metal_device, vs, &fs, blit_desc, &err);
+		if (m_metal_blit_pipeline == nullptr) {
+			EXIT("Metal swapchain blit pipeline compile failed: %s\n", err.c_str());
+		}
+
+		MetalRenderPipelineDesc overlay_desc = blit_desc;
+		overlay_desc.blend_enable[0]    = true;
+		overlay_desc.src_color_blend[0] = MetalBlendFactorFromVk(vk::BlendFactor::eOne);
+		overlay_desc.dst_color_blend[0] = MetalBlendFactorFromVk(vk::BlendFactor::eOneMinusSrcAlpha);
+		overlay_desc.color_blend_op[0]  = MetalBlendOpFromVk(vk::BlendOp::eAdd);
+		overlay_desc.src_alpha_blend[0] = MetalBlendFactorFromVk(vk::BlendFactor::eOne);
+		overlay_desc.dst_alpha_blend[0] = MetalBlendFactorFromVk(vk::BlendFactor::eOneMinusSrcAlpha);
+		overlay_desc.alpha_blend_op[0]  = MetalBlendOpFromVk(vk::BlendOp::eAdd);
+		overlay_desc.label              = "SwapchainOverlay";
+		m_metal_overlay_pipeline =
+		    MetalRenderPipeline::Compile(graphics.metal_device, vs, &fs, overlay_desc, &err);
+		if (m_metal_overlay_pipeline == nullptr) {
+			EXIT("Metal swapchain overlay pipeline compile failed: %s\n", err.c_str());
+		}
+	}
+
+	std::string err;
+	if (m_metal_nearest_sampler == nullptr) {
+		MetalSamplerDesc nearest_desc {};
+		nearest_desc.min_filter = 0;
+		nearest_desc.mag_filter = 0;
+		nearest_desc.mip_filter = 0;
+		m_metal_nearest_sampler =
+		    MetalSampler::Create(graphics.metal_device, nearest_desc, &err);
+		EXIT_IF(m_metal_nearest_sampler == nullptr);
+	}
+	if (m_metal_linear_sampler == nullptr) {
+		MetalSamplerDesc linear_desc {};
+		linear_desc.min_filter = 1;
+		linear_desc.mag_filter = 1;
+		linear_desc.mip_filter = 0;
+		m_metal_linear_sampler =
+		    MetalSampler::Create(graphics.metal_device, linear_desc, &err);
+		EXIT_IF(m_metal_linear_sampler == nullptr);
+	}
+
+	constexpr uint32_t kMetalSwapchainImages = 3;
+	m_metal_image_count = kMetalSwapchainImages;
+	m_image_acquired_ticks.assign(kMetalSwapchainImages, 0);
+	m_spatial_upscalers.clear();
+	m_spatial_failed.assign(kMetalSwapchainImages, true);
+	m_image_index = 0;
+	m_frame_index = 0;
+
+	PRESENT_PROBE_LOG("Metal presentation: SDR format={} colorspace={} extent={}x{} images={} "
+	                  "mode={}\n",
+	                  vk::to_string(m_format), vk::to_string(m_color_space), m_extent.width,
+	                  m_extent.height, kMetalSwapchainImages,
+	                  present_mode == Config::PresentMode::Immediate ? "Immediate" : "Fifo");
+}
+
+void Swapchain::DestroyMetal() {
+	auto& graphics = m_window.graphic_ctx;
+	if (graphics.metal_queue != nullptr) {
+		Common::LockGuard queue_lock(QueueMutex());
+		MetalWaitQueueIdle(graphics.metal_queue);
+	}
+	MetalReleaseDrawable(&m_metal_drawable);
+	m_metal_drawable_texture = nullptr;
+	m_metal_probe_buffer.reset();
+	m_probe_mapped     = nullptr;
+	m_probe_size       = 0;
+	m_probe_reading    = false;
+	m_probe_src_size   = 0;
+	m_probe_dst_size   = 0;
+	m_probe_dst_offset = 0;
+	m_spatial_upscalers.clear();
+	m_spatial_failed.clear();
+	if (m_system_overlay != nullptr) {
+		m_system_overlay->ReleaseVulkan();
+	}
+	m_metal_blit_pipeline.reset();
+	m_metal_overlay_pipeline.reset();
+	m_metal_nearest_sampler.reset();
+	m_metal_linear_sampler.reset();
+	m_image_acquired_ticks.clear();
+	m_metal_image_count = 0;
+	m_format            = vk::Format::eUndefined;
+	m_extent            = {};
+	m_window_extent     = {};
+	m_image_index       = static_cast<uint32_t>(-1);
+	m_frame_index       = 0;
+}
+
+Swapchain::Status Swapchain::AcquireNextMetalImage(CommandScheduler& scheduler) {
+	EXIT_IF(m_window.metal_backend == nullptr || m_frame_index >= m_image_acquired_ticks.size());
+	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
+	MetalReleaseDrawable(&m_metal_drawable);
+	m_metal_drawable_texture = nullptr;
+	void* layer = m_window.metal_backend->MetalLayerHandle();
+	uint32_t dw = 0;
+	uint32_t dh = 0;
+	if (!MetalAcquireNextDrawable(layer, &m_metal_drawable, &m_metal_drawable_texture, &dw, &dh)) {
+		return Status::Recreate;
+	}
+	if (dw != m_extent.width || dh != m_extent.height) {
+		MetalReleaseDrawable(&m_metal_drawable);
+		m_metal_drawable_texture = nullptr;
+		return Status::Recreate;
+	}
+	m_image_index = m_frame_index;
+	return Status::Success;
+}
+
+void Swapchain::RecordPresentMetalCommands(CommandBuffer& command, Presenter::Frame* source,
+                                           const Presenter::Layer& overlay,
+                                           bool draw_system_overlay) {
+	m_metal_producers = {};
+	if (source != nullptr) {
+		m_metal_producers[0] = {source->producer_metal_event, source->producer_tick};
+	}
+	if (overlay.frame != nullptr) {
+		m_metal_producers[1] = {overlay.frame->producer_metal_event, overlay.frame->producer_tick};
+	}
+	EXIT_IF(m_metal_drawable_texture == nullptr);
+
+	const bool blank   = source == nullptr || source->blank;
+	++m_probe_presents;
+	(blank ? m_probe_blank : m_probe_real)++;
+	const bool changed = blank != m_probe_last_blank;
+	m_probe_last_blank = blank;
+	if (m_probe_presents <= kPresentProbeLead || changed ||
+	    m_probe_presents % kPresentProbeEvery == 0) {
+		PRESENT_PROBE_LOG("[present-probe] #{} ({} blank, {} real) image={}/{} swapchain={}x{} "
+		                  "format={} colorspace={} hdr={} source={} {}x{} format={} overlay={}\n",
+		                  m_probe_presents, m_probe_blank, m_probe_real, m_image_index, ImageCount(),
+		                  m_extent.width, m_extent.height, vk::to_string(m_format),
+		                  vk::to_string(m_color_space), m_hdr_active,
+		                  source != nullptr ? (blank ? "blank" : "frame") : "none",
+		                  source != nullptr ? source->image.extent.width : 0u,
+		                  source != nullptr ? source->image.extent.height : 0u,
+		                  source != nullptr ? vk::to_string(source->image.format) : "none",
+		                  overlay.frame != nullptr ? "layer" : "none");
+	}
+
+	auto* session = command.MetalSession();
+	EXIT_IF(session == nullptr);
+
+	for (const auto& [event, tick]: m_metal_producers) {
+		if (event != nullptr && tick != 0) {
+			session->WaitForEvent(event, tick);
+		}
+	}
+
+	bool linear_filter = true;
+	if (source != nullptr) {
+		const auto requested_filter = Config::GetPresentFilter();
+		const auto features =
+		    m_window.graphic_ctx.GetFormatProperties(source->image.format).optimalTilingFeatures;
+		const bool linear_supported = static_cast<bool>(
+		    features & vk::FormatFeatureFlagBits::eSampledImageFilterLinear);
+		linear_filter = requested_filter != Config::PresentFilter::Nearest && linear_supported;
+		g_present_nearest.store(!linear_filter, std::memory_order_relaxed);
+		g_present_temporal.store(source->temporal, std::memory_order_relaxed);
+		g_present_spatial.store(false, std::memory_order_relaxed);
+		g_present_upscale_extent.store(0, std::memory_order_relaxed);
+	} else {
+		g_present_temporal.store(false, std::memory_order_relaxed);
+		g_present_spatial.store(false, std::memory_order_relaxed);
+		g_present_upscale_extent.store(0, std::memory_order_relaxed);
+	}
+
+	MetalRenderPassDesc rp {};
+	rp.color_count           = 1;
+	rp.colors[0].texture_view = m_metal_drawable_texture;
+	rp.colors[0].clear        = true;
+	rp.colors[0].clear_rgba[3] = 1.0;
+	rp.width                 = m_extent.width;
+	rp.height                = m_extent.height;
+	session->BeginRenderPass(rp);
+	session->SetViewport(0.0, 0.0, static_cast<double>(m_extent.width),
+	                     static_cast<double>(m_extent.height), 0.0, 1.0);
+	session->SetScissor(0, 0, m_extent.width, m_extent.height);
+	session->SetCullMode(0);
+	session->SetFillMode(false);
+	session->SetDepthClip(true);
+
+	if (source != nullptr && source->image.metal_texture != nullptr) {
+		session->SetRenderPipeline(*m_metal_blit_pipeline);
+		session->SetFragmentTexture(source->image.metal_texture->NativeHandle(), m_metal_tex_slot);
+		session->SetFragmentSampler(
+		    linear_filter ? m_metal_linear_sampler->NativeHandle()
+		                  : m_metal_nearest_sampler->NativeHandle(),
+		    m_metal_sampler_slot);
+		if (m_metal_has_push_slot) {
+			const uint32_t flags =
+			    1u |
+			    (source->image.format == vk::Format::eR16G16B16A16Sfloat ? 8u : 0u);
+			session->SetFragmentBytes(&flags, sizeof(flags), m_metal_push_slot);
+		}
+		session->DrawPrimitives(3u, 0, 3, 1, 0);
+	}
+
+	if (overlay.frame != nullptr && overlay.frame->image.metal_texture != nullptr) {
+		const auto& frame = *overlay.frame;
+		session->SetRenderPipeline(*m_metal_overlay_pipeline);
+		session->SetFragmentTexture(frame.image.metal_texture->NativeHandle(), m_metal_tex_slot);
+		session->SetFragmentSampler(m_metal_linear_sampler->NativeHandle(), m_metal_sampler_slot);
+		if (m_metal_has_push_slot) {
+			const uint32_t flags =
+			    (overlay.premultiplied_alpha ? 1u : 0u) | (m_hdr_active ? 2u : 0u) |
+			    (frame.hdr ? 4u : 0u) |
+			    (frame.image.format == vk::Format::eR16G16B16A16Sfloat ? 8u : 0u);
+			session->SetFragmentBytes(&flags, sizeof(flags), m_metal_push_slot);
+		}
+		session->DrawPrimitives(3u, 0, 3, 1, 0);
+	}
+	session->EndRenderPass();
+
+	if (source != nullptr) {
+		BeginProbeSampleMetal(*session, source);
+	}
+	ProbeDestinationMetal(*session);
+
+	if (draw_system_overlay) {
+		m_system_overlay->RecordMetal(*session, m_metal_drawable_texture, m_extent.width,
+		                              m_extent.height);
+	}
+	if (m_metal_drawable != nullptr) {
+		session->PresentDrawable(m_metal_drawable);
+	}
+}
+
+void Swapchain::BeginProbeSampleMetal(MetalCommandSession& session,
+                                      const Presenter::Frame* source) {
+	if (source == nullptr || source->blank || source->image.metal_texture == nullptr ||
+	    m_probe_samples >= kPresentCheckMax || m_probe_reading) {
+		return;
+	}
+	const bool first_frames = m_probe_real <= kPresentCheckLead;
+	const bool periodic     = m_probe_presents % kPresentCheckEvery == 0;
+	if (!first_frames && !periodic) {
+		return;
+	}
+	const auto src_element = vk::blockSize(source->image.format);
+	const auto dst_element = vk::blockSize(m_format);
+	if (src_element == 0 || dst_element == 0 || vk::isCompressed(source->image.format) ||
+	    vk::isCompressed(m_format)) {
+		return;
+	}
+	const uint32_t src_w      = source->image.extent.width;
+	const uint32_t src_h      = source->image.extent.height;
+	const uint64_t src_size   = static_cast<uint64_t>(src_element) * src_w * src_h;
+	const uint64_t dst_size   = static_cast<uint64_t>(dst_element) * m_extent.width * m_extent.height;
+	const uint64_t dst_offset = Common::AlignUp(src_size, 256ull);
+	if (src_size == 0) {
+		return;
+	}
+	auto& graphics = m_window.graphic_ctx;
+	if (dst_offset + dst_size > m_probe_size || m_metal_probe_buffer == nullptr) {
+		std::string err;
+		m_metal_probe_buffer =
+		    MetalBuffer::Create(graphics.metal_device, dst_offset + dst_size, true,
+		                        "PresentProbe", &err);
+		if (m_metal_probe_buffer == nullptr || m_metal_probe_buffer->Mapped() == nullptr) {
+			m_metal_probe_buffer.reset();
+			m_probe_mapped = nullptr;
+			m_probe_size   = 0;
+			return;
+		}
+		m_probe_mapped = m_metal_probe_buffer->Mapped();
+		m_probe_size   = dst_offset + dst_size;
+	}
+	if (m_probe_mapped == nullptr || dst_offset + dst_size > m_probe_size) {
+		return;
+	}
+	session.CopyTextureToBufferRegion(source->image.metal_texture->NativeHandle(), 0, 0, 0, 0, 0,
+	                                  src_w, src_h, 1, m_metal_probe_buffer->NativeHandle(), 0,
+	                                  static_cast<uint64_t>(src_element) * src_w, src_size);
+	m_probe_extent     = {src_w, src_h};
+	m_probe_format     = source->image.format;
+	m_probe_src_size   = src_size;
+	m_probe_dst_offset = dst_offset;
+	m_probe_dst_size   = dst_size;
+	m_probe_reading    = true;
+	++m_probe_samples;
+}
+
+void Swapchain::ProbeDestinationMetal(MetalCommandSession& session) {
+	if (!m_probe_reading || m_probe_dst_size == 0 || m_metal_probe_buffer == nullptr ||
+	    m_metal_drawable_texture == nullptr) {
+		return;
+	}
+	const auto dst_element = vk::blockSize(m_format);
+	if (dst_element == 0) {
+		return;
+	}
+	session.CopyTextureToBufferRegion(m_metal_drawable_texture, 0, 0, 0, 0, 0, m_extent.width,
+	                                  m_extent.height, 1, m_metal_probe_buffer->NativeHandle(),
+	                                  m_probe_dst_offset,
+	                                  static_cast<uint64_t>(dst_element) * m_extent.width,
+	                                  m_probe_dst_size);
+}
+
+void Swapchain::FinishProbeSampleMetal(CommandScheduler& scheduler, uint64_t tick) {
+	if (!m_probe_reading) {
+		return;
+	}
+	m_probe_reading = false;
+	scheduler.Wait(tick);
+	if (m_probe_mapped == nullptr) {
+		return;
+	}
+	const auto* bytes = static_cast<const uint8_t*>(m_probe_mapped);
+	const auto  src   = ProbeContent(bytes, 0, m_probe_src_size);
+	const auto  at    = [&](uint64_t offset) {
+		return fmt::format("{:02x}{:02x}{:02x}{:02x}", bytes[offset], bytes[offset + 1],
+		                   bytes[offset + 2], bytes[offset + 3]);
+	};
+	const auto dst = ProbeContent(bytes, m_probe_dst_offset, m_probe_dst_size);
+	PRESENT_PROBE_LOG("[present-check] real={} src={}x{} {} lit={}/{} hash={:016x} first={} | "
+	                  "dst={}x{} {} lit={}/{} hash={:016x} first={}\n",
+	                  m_probe_real, m_probe_extent.width, m_probe_extent.height,
+	                  vk::to_string(m_probe_format), src.first, m_probe_src_size, src.second,
+	                  at(0), m_extent.width, m_extent.height, vk::to_string(m_format), dst.first,
+	                  m_probe_dst_size, dst.second, at(m_probe_dst_offset));
+}
+#endif
 
 Presenter::Presenter(WindowContext& window): Presenter(window, 0) {}
 
@@ -1406,7 +1990,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->render_width = info.extent.width;
 	frame->render_height = info.extent.height;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
-	auto&             image = m_impl->ResolveSurface(info);
+	auto&             image = m_impl->ResolveSurface(info, hdr);
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
 	}
@@ -1545,7 +2129,7 @@ void Presenter::Impl::Present() {
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	PRESENT_PROBE_LOG("Vulkan presentation retry exhausted; dropping frame\n");
+	PRESENT_PROBE_LOG("Presentation retry exhausted; dropping frame\n");
 }
 
 void Presenter::Discard(Frame& frame) {

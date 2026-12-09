@@ -17,10 +17,16 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalRuntime.h"
+#include <dispatch/dispatch.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <limits>
 #include <span>
 #include <vector>
@@ -238,7 +244,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache) {
+                            vk::PipelineCache                      driver_cache
+#if defined(__APPLE__)
+                            , MetalPipelineBinaryArchive*          metal_cache
+#endif
+) {
 	const auto& vs_input_info  = vertex_info.front();
 	const auto& vertex_program = programs.vertex[0];
 	const auto& pixel_program  = programs.pixel;
@@ -252,6 +262,200 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	EXIT_NOT_IMPLEMENTED(mesh && !graphics.mesh_shader_enabled);
 	const bool rect_list =
 	    !mesh && !tessellation && static_params.topology == vk::PrimitiveTopology::ePatchList;
+
+#if defined(__APPLE__)
+	if (graphics.use_metal) {
+		static_cast<void>(driver_cache);
+		EXIT_NOT_IMPLEMENTED(tessellation);
+
+		std::vector<uint32_t>            patched_vs_spirv;
+		std::vector<uint32_t>            patched_ps_spirv;
+		const MetalAbiTranslatedShader*  vs_abi_ptr = nullptr;
+		const MetalAbiTranslatedShader*  fs_abi_ptr = nullptr;
+		if (ps_active && pixel_program.metal_data != nullptr &&
+		    pixel_program.metal_data->flat_alias_locations_mask != 0 &&
+		    PatchMetalFlatAliasStageIo(vertex_program.metal_data->spirv,
+		                               pixel_program.metal_data->spirv, patched_vs_spirv,
+		                               patched_ps_spirv)) {
+			dispatch_group_t group = dispatch_group_create();
+			dispatch_queue_t q     = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+			const auto*      ps_spv_ptr = &patched_ps_spirv;
+			const uint64_t   ps_id      = pixel_program.id;
+			auto*            fs_out     = &pipeline.metal_fs_override;
+			dispatch_group_async(group, q, ^{
+				*fs_out = TranslateMetalAbiVariant(*ps_spv_ptr, false, false, ps_id);
+			});
+			pipeline.metal_vs_override = TranslateMetalAbiVariant(
+			    patched_vs_spirv, pipeline.metal_flip_vert_y, static_params.negative_one_to_one,
+			    vertex_program.id);
+			dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+			vs_abi_ptr = &*pipeline.metal_vs_override;
+			fs_abi_ptr = &*pipeline.metal_fs_override;
+		} else {
+			const bool parallel_ps =
+			    ps_active && pixel_program.metal_data != nullptr &&
+			    pixel_program.id != vertex_program.id &&
+			    pixel_program.metal_data != vertex_program.metal_data &&
+			    !pixel_program.metal_data->variants[0].has_value();
+			if (parallel_ps) {
+				dispatch_group_t group = dispatch_group_create();
+				dispatch_queue_t q     = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+				const auto*      ps_prog_ptr = &pixel_program;
+				const MetalAbiTranslatedShader* async_fs = nullptr;
+				auto*            async_fs_ptr = &async_fs;
+				dispatch_group_async(group, q, ^{
+					*async_fs_ptr = &GetOrTranslateMetalShader(*ps_prog_ptr, false, false);
+				});
+				vs_abi_ptr = &GetOrTranslateMetalShader(vertex_program, pipeline.metal_flip_vert_y,
+				                                        static_params.negative_one_to_one);
+				dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+				fs_abi_ptr = async_fs;
+			} else {
+				vs_abi_ptr = &GetOrTranslateMetalShader(vertex_program, pipeline.metal_flip_vert_y,
+				                                        static_params.negative_one_to_one);
+				fs_abi_ptr =
+				    ps_active ? &GetOrTranslateMetalShader(pixel_program, false, false) : nullptr;
+			}
+		}
+		const auto* fs_abi = fs_abi_ptr;
+		pipeline.metal_fs  = fs_abi_ptr;
+
+		MetalRenderPipelineDesc desc {};
+		desc.color_count = rendering.color_count;
+		for (uint32_t i = 0; i < rendering.color_count && i < 8u; ++i) {
+			desc.color_formats[i] = MetalPixelFormatFromVk(rendering.color_formats[i]);
+			desc.color_write_masks[i] = static_cast<uint8_t>(static_params.color_mask[i] & 0x0fu);
+			desc.blend_enable[i]      = static_params.blend_enable[i];
+			if (static_params.blend_enable[i]) {
+				const auto src_color = GetBlendFactor(static_params.color_srcblend[i]);
+				const auto dst_color = GetBlendFactor(static_params.color_destblend[i]);
+				const auto color_op  = GetBlendOp(static_params.color_comb_fcn[i]);
+				desc.src_color_blend[i] = MetalBlendFactorFromVk(src_color);
+				desc.dst_color_blend[i] = MetalBlendFactorFromVk(dst_color);
+				desc.color_blend_op[i]  = MetalBlendOpFromVk(color_op);
+				desc.src_alpha_blend[i] = static_params.separate_alpha_blend[i]
+				                              ? MetalBlendFactorFromVk(
+				                                    GetBlendFactor(static_params.alpha_srcblend[i]))
+				                              : desc.src_color_blend[i];
+				desc.dst_alpha_blend[i] = static_params.separate_alpha_blend[i]
+				                              ? MetalBlendFactorFromVk(
+				                                    GetBlendFactor(static_params.alpha_destblend[i]))
+				                              : desc.dst_color_blend[i];
+				desc.alpha_blend_op[i]  = static_params.separate_alpha_blend[i]
+				                              ? MetalBlendOpFromVk(
+				                                    GetBlendOp(static_params.alpha_comb_fcn[i]))
+				                              : desc.color_blend_op[i];
+			}
+		}
+		if (rendering.depth_format != vk::Format::eUndefined) {
+			desc.depth_format =
+			    MetalPixelFormatFromVk(rendering.depth_format, vk::ImageAspectFlagBits::eDepth);
+		}
+		if (rendering.stencil_format != vk::Format::eUndefined) {
+			// Render pipeline attachment format for D32S8 must be Depth32Float_Stencil8 (not X32_Stencil8).
+			desc.stencil_format = MetalPixelFormatFromVk(
+			    rendering.stencil_format,
+			    vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil);
+		}
+		desc.sample_count = static_params.samples;
+
+		std::array<MetalVertexAttributeDesc, ShaderVertexInputInfo::RES_MAX>    mtl_attrs {};
+		std::array<MetalVertexBufferLayoutDesc, ShaderVertexInputInfo::RES_MAX> mtl_layouts {};
+		if (!mesh) {
+			for (uint32_t binding = 0; binding < vertex_input.binding_count; ++binding) {
+				mtl_layouts[binding].buffer_index = vs_abi_ptr->vertex_buffer_base_slot + binding;
+				mtl_layouts[binding].stride       = vertex_input.bindings[binding].stride;
+				mtl_layouts[binding].per_instance = vertex_input.bindings[binding].instance;
+			}
+			for (uint32_t index = 0; index < vertex_input.attribute_count; ++index) {
+				vk::Format attr_vk_fmt         = vk::Format::eUndefined;
+				uint32_t   attr_size           = 4;
+				const auto registers_num       = vs_input_info.resources_dst[index].registers_num;
+				const auto compiled_components = vs_input_info.stage.program->info.vertex_fetch_components[index];
+				const auto used_components =
+				    compiled_components > 0 ? static_cast<int>(compiled_components) : registers_num;
+				GetInputFormat(vs_input_info.resources[index], attr_vk_fmt, attr_size,
+				               static_cast<uint32_t>(used_components));
+				const uint32_t mtl_vfmt = MetalVertexFormatFromVk(attr_vk_fmt);
+				if (mtl_vfmt == 0u) {
+					EXIT("unsupported Metal vertex attribute format: %s\n",
+					     vk::to_string(attr_vk_fmt).c_str());
+				}
+				mtl_attrs[index].location = index;
+				mtl_attrs[index].buffer_index =
+				    vs_abi_ptr->vertex_buffer_base_slot + vertex_input.attributes[index].binding;
+				mtl_attrs[index].format = mtl_vfmt;
+				mtl_attrs[index].offset = vertex_input.attributes[index].offset;
+			}
+			desc.vertex_attributes =
+			    std::span<const MetalVertexAttributeDesc>(mtl_attrs.data(), vertex_input.attribute_count);
+			desc.vertex_layouts =
+			    std::span<const MetalVertexBufferLayoutDesc>(mtl_layouts.data(), vertex_input.binding_count);
+		} else {
+			desc.max_mesh_threads_per_threadgroup =
+			    std::max(1u, vs_abi_ptr->workgroup_size[0]) *
+			    std::max(1u, vs_abi_ptr->workgroup_size[1]) *
+			    std::max(1u, vs_abi_ptr->workgroup_size[2]);
+		}
+		if (rect_list) {
+			const auto raw_params =
+			    GetRectListParameters(vs_input_info, ps_active ? ps_input_info : nullptr);
+			std::vector<MetalRectListParamMap> rl_params;
+			rl_params.reserve(raw_params.size());
+			for (const auto& p: raw_params) {
+				rl_params.push_back(MetalRectListParamMap {
+				    p.input_location, p.output_location, p.flat});
+			}
+			MetalAbiTranslatedShader rect_vs = BuildMetalRectListVertexShader(
+			    *vs_abi_ptr, desc.vertex_attributes, desc.vertex_layouts, rl_params, ps_active);
+			if (!rect_vs.ok) {
+				EXIT("Metal RectList vertex wrapper failed (VS=%" PRIu64 "): %s\n",
+				     vertex_program.id, rect_vs.error.c_str());
+			}
+			pipeline.metal_vs_override = std::move(rect_vs);
+			vs_abi_ptr                 = &*pipeline.metal_vs_override;
+			desc.is_rect_list          = true;
+		}
+		const auto& vs_abi = *vs_abi_ptr;
+		pipeline.metal_vs  = vs_abi_ptr;
+		bool gfx_hit       = false;
+		desc.binary_archive = metal_cache;
+		desc.out_cache_hit  = &gfx_hit;
+		desc.label          = rect_list ? "KytyGraphicsRectList" : "KytyGraphics";
+		std::string err;
+		const auto  t_gfx0 = std::chrono::steady_clock::now();
+		pipeline.metal_render =
+		    MetalRenderPipeline::Compile(graphics.metal_device, vs_abi, fs_abi, desc, &err);
+		const auto gfx_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                        std::chrono::steady_clock::now() - t_gfx0)
+		                        .count();
+		if (gfx_ms >= 200) {
+			LOGF("MetalGraphicsSlow: VS=%" PRIu64 " PS=%" PRIu64 " ms=%" PRId64 " hit=%d mesh=%d\n",
+			     vertex_program.id, ps_active ? pixel_program.id : 0,
+			     static_cast<int64_t>(gfx_ms), gfx_hit ? 1 : 0,
+			     vs_abi.stage == MetalShaderStage::Mesh ? 1 : 0);
+		}
+		if (pipeline.metal_render == nullptr) {
+			EXIT("Metal graphics pipeline compile failed (VS=%" PRIu64 " PS=%" PRIu64 "): %s\n",
+			     vertex_program.id, ps_active ? pixel_program.id : 0, err.c_str());
+		}
+		pipeline.metal_render->SetDebugHashes(vertex_program.id,
+		                                      ps_active ? pixel_program.id : 0);
+
+		pipeline.metal_primitive_type = MetalPrimitiveTypeFromVk(
+		    rect_list ? vk::PrimitiveTopology::eTriangleList : static_params.topology);
+		pipeline.metal_cull_all  = static_params.cull_front && static_params.cull_back && !rect_list;
+		pipeline.metal_cull_mode = rect_list
+		                               ? MetalCullModeFromVk(false, false)
+		                               : MetalCullModeFromVk(static_params.cull_front,
+		                                                     static_params.cull_back);
+		pipeline.metal_front_facing = MetalWindingFromVk(static_params.face);
+		pipeline.metal_wireframe = static_params.polygon_mode == vk::PolygonMode::eLine;
+		pipeline.metal_depth_clip = static_params.depth_clip_enable;
+		pipeline.metal_rect_list  = rect_list;
+		return;
+	}
+#endif
 
 	vk::ShaderModule tess_control_shader_module = nullptr;
 	vk::ShaderModule tess_eval_shader_module    = nullptr;
@@ -584,7 +788,55 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
-                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache) {
+                            const ShaderProgram& compute_program, vk::PipelineCache driver_cache
+#if defined(__APPLE__)
+                            , MetalPipelineBinaryArchive* metal_cache
+#endif
+) {
+#if defined(__APPLE__)
+	if (graphics.use_metal) {
+		static_cast<void>(input_info);
+		static_cast<void>(driver_cache);
+		const auto  t_cross0 = std::chrono::steady_clock::now();
+		const auto& cs_abi   = GetOrTranslateMetalShader(compute_program, false, false);
+		const auto  cross_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                          std::chrono::steady_clock::now() - t_cross0)
+		                          .count();
+		if (cross_ms >= 250) {
+			LOGF("MetalTranslateSlow: CS=%" PRIu64 " cross_ms=%" PRId64 " msl_kb=%zu\n",
+			     compute_program.id, static_cast<int64_t>(cross_ms),
+			     cs_abi.msl_source.size() / 1024u);
+		}
+		pipeline.metal_cs  = &cs_abi;
+		std::string err;
+		bool        cs_hit = false;
+		pipeline.metal_compute =
+		    MetalComputePipeline::Compile(graphics.metal_device, cs_abi, {}, &err, metal_cache, &cs_hit);
+		if (pipeline.metal_compute == nullptr) {
+			EXIT("Metal compute pipeline compile failed (CS=%" PRIu64 "): %s\n",
+			     compute_program.id, err.c_str());
+		}
+		const uint64_t sh_hash = input_info.stage.program != nullptr
+		                             ? input_info.stage.program->shader_hash
+		                             : compute_program.id;
+		pipeline.metal_compute->SetDebugHash(sh_hash);
+		if (!cs_hit && cs_abi.msl_source.size() >= 600u * 1024u) {
+			uint64_t fnv = 14695981039346656037ull;
+			for (const unsigned char ch: cs_abi.msl_source) {
+				fnv ^= ch;
+				fnv *= 1099511628211ull;
+			}
+			LOGF("[cs-miss-id] prog=%" PRIu64 " hash=0x%016" PRIx64 " kb=%zu fnv=0x%016" PRIx64
+			     " push=%u\n",
+			     compute_program.id, sh_hash, cs_abi.msl_source.size() / 1024u, fnv,
+			     input_info.stage.program != nullptr
+			         ? input_info.stage.program->bindings.push_data_start_dword
+			         : 0u);
+		}
+		return;
+	}
+#endif
+	const auto compute_module = compute_program.module;
 	EXIT_IF(compute_module == nullptr);
 
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};

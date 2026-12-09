@@ -30,6 +30,7 @@ struct RenderState {
 	uint32_t                                                   height                = 0;
 	uint32_t                                                   num_layers            = 1;
 	uint32_t                                                   num_color_attachments = 0;
+	uint32_t                                                   default_sample_count  = 1;
 
 	bool operator==(const RenderState&) const = default;
 };

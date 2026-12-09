@@ -15,6 +15,7 @@ namespace Libs::Graphics {
 class CommandScheduler;
 class Buffer;
 class Image;
+class MetalComputePipeline;
 class StreamBuffer;
 struct GraphicContext;
 struct TileManagerTestAccess;
@@ -117,6 +118,14 @@ private:
 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
 	                            const Tiling& tiling, bool clear_target);
 	[[nodiscard]] vk::Pipeline GetPipeline(uint32_t slot);
+#if defined(__APPLE__)
+	[[nodiscard]] const MetalComputePipeline& GetMetalPipeline(uint32_t slot);
+	void DispatchMetalCompute(const MetalComputePipeline& pipeline, vk::Buffer source,
+	                          uint64_t source_offset, uint64_t source_range, vk::Buffer target,
+	                          uint64_t target_offset, uint64_t target_range,
+	                          const vk::DescriptorBufferInfo* params_ubo, const void* push_data,
+	                          size_t push_size, uint32_t groups_x, uint32_t groups_y);
+#endif
 
 	GraphicContext&                         m_graphics;
 	CommandScheduler&                       m_scheduler;
@@ -130,6 +139,14 @@ private:
 	vk::Pipeline                            m_d24_to_d16      = nullptr;
 	vk::Pipeline                            m_d32_to_d16      = nullptr;
 	vk::Pipeline                            m_color_transform = nullptr;
+#if defined(__APPLE__)
+	std::array<std::unique_ptr<MetalComputePipeline>, PipelineCount> m_metal_pipelines {};
+	std::unique_ptr<MetalComputePipeline>                            m_metal_d16_to_d24;
+	std::unique_ptr<MetalComputePipeline>                            m_metal_d16_to_d32;
+	std::unique_ptr<MetalComputePipeline>                            m_metal_d24_to_d16;
+	std::unique_ptr<MetalComputePipeline>                            m_metal_d32_to_d16;
+	std::unique_ptr<MetalComputePipeline>                            m_metal_color_transform;
+#endif
 };
 
 } // namespace Libs::Graphics

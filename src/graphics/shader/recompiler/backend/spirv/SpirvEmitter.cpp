@@ -43,7 +43,8 @@ void ValidateNativeProgram(const IR::Program& program, bool lds_storage) {
 	const auto indirect_buffer_handle = [&](const IR::Inst& handle) {
 		return program.info.uses_dma && handle.NumArgs() == 4u && !handle.Uses().empty() &&
 		       std::ranges::all_of(handle.Uses(), [&](const IR::Use& use) {
-			       if (IR::BufferAccessOf(use.user->GetOpcode()) != IR::BufferAccess::Read) {
+			       const auto access = IR::BufferAccessOf(use.user->GetOpcode());
+			       if (access != IR::BufferAccess::Read && access != IR::BufferAccess::Write) {
 				       return false;
 			       }
 			       const auto index = use.user->Flags<IR::MemoryFlags>().index;
@@ -179,6 +180,9 @@ void ValidateNativeProgram(const IR::Program& program, bool lds_storage) {
 	expected[static_cast<size_t>(Kind::FlattenedSrt)] = uses_flattened_srt;
 	expected[static_cast<size_t>(Kind::ShaderData)] =
 	    program.bindings.ShaderDataDwords() != 0 && !program.bindings.UsesPushData();
+	for (uint32_t index = IR::FirstImageBinding; index < static_cast<uint32_t>(Kind::Samplers); ++index) {
+		expected[index] = IR::QuantizeImageDescriptorCount(expected[index]);
+	}
 	uint64_t descriptor_mask = 0;
 	for (uint32_t index = 0; index < expected.size(); ++index) {
 		if (expected[index] != 0) descriptor_mask |= uint64_t{1} << index;
@@ -205,7 +209,8 @@ void ValidateNativeProgram(const IR::Program& program, bool lds_storage) {
 
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   uint32_t push_data_start_dword, bool maintenance8_enabled,
-                                  bool emit_debug_info) {
+                                  bool emit_debug_info, bool split_per_vertex_inputs,
+                                  bool scalar_graphics_subgroups, bool emulate_int64_atomics) {
 	using namespace Emitter;
 
 	if (program.stage != ShaderType::Compute && program.stage != ShaderType::Vertex &&
@@ -221,6 +226,8 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	IR::ValidateProgram(program, true);
 	program.bindings = {.push_data_start_dword = push_data_start_dword};
 	EmitterState state(program, input_info, maintenance8_enabled);
+	state.split_per_vertex_inputs = split_per_vertex_inputs;
+	state.emulate_int64_atomics   = emulate_int64_atomics;
 	if (emit_debug_info) {
 		char name[64];
 		std::snprintf(name, sizeof(name), "rdna2-%016" PRIx64 "-block-byte-pc-plus-one",
@@ -232,11 +239,9 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
 	        ? 2u
 	        : 1u;
-#if defined(__APPLE__)
-	// Fragment and compute functions can use subgroups on Metal; nothing else can. Emitting the
-	// builtin at all fails the pipeline compile, so the wave collapses to the invoking lane.
-	state.scalar_subgroups = program.stage != ShaderType::Pixel && program.stage != ShaderType::Compute;
-#endif
+	// Use the Metal scalar fallback only when requested by the target backend.
+	state.scalar_subgroups = scalar_graphics_subgroups && program.stage != ShaderType::Pixel &&
+	                         program.stage != ShaderType::Compute;
 	DefineModule(state);
 	ValidateNativeProgram(program, program.stage == ShaderType::Compute &&
 	                                   input_info.compute != nullptr && input_info.compute->lds_storage);

@@ -727,6 +727,9 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_XAD_U32: return V_XAD_U32(inst);
 		case O::V_LSHL_OR_B32: return V_LSHL_OR_B32(inst);
 		case O::V_CNDMASK_B32: return V_CNDMASK_B32(inst);
+		case O::V_INTERP_P1LL_F16:
+		case O::V_INTERP_P1LV_F16:
+		case O::V_INTERP_P2_F16: return EmitInterpolation(inst);
 		default: return FailMissingTranslation(inst);
 	}
 }

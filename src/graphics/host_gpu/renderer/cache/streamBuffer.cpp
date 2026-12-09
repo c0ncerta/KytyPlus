@@ -5,6 +5,9 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalHandles.h"
+#endif
 
 #include <cstring>
 #include <numeric>
@@ -60,7 +63,30 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
-	EXIT_IF(graphics.allocator == nullptr || size == 0);
+	EXIT_IF(size == 0);
+#if defined(__APPLE__)
+	if (graphics.use_metal) {
+		EXIT_IF(graphics.metal_device == nullptr);
+		std::string err;
+		// Apple Silicon UMA: keep buffers shared so Mapped() and GpuAddress() both work seamlessly.
+		m_metal_buffer = MetalBuffer::Create(graphics.metal_device, size, true, "KytyBuffer", &err);
+		if (m_metal_buffer == nullptr) {
+			graphics.LogMemoryBudget();
+		}
+		EXIT_NOT_IMPLEMENTED(m_metal_buffer == nullptr);
+		m_buffer = AsVkBuffer(m_metal_buffer.get());
+		if (bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress)) {
+			m_device_address = m_metal_buffer->GpuAddress();
+			EXIT_IF(m_device_address == 0);
+		}
+		m_coherent = true;
+		if (m_metal_buffer->Mapped() != nullptr) {
+			m_mapped = {m_metal_buffer->Mapped(), static_cast<size_t>(size)};
+		}
+		return;
+	}
+#endif
+	EXIT_IF(graphics.allocator == nullptr);
 
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
@@ -103,6 +129,13 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 }
 
 Buffer::~Buffer() {
+#if defined(__APPLE__)
+	if (m_metal_buffer != nullptr) {
+		m_metal_buffer.reset();
+		m_buffer = nullptr;
+		return;
+	}
+#endif
 	if (m_buffer != nullptr) {
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}
@@ -166,6 +199,16 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 		EXIT("Buffer: overlapping self-copy\n");
 	}
 	command.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics->use_metal) {
+		auto* src_mtl = source.Metal();
+		auto* dst_mtl = Metal();
+		EXIT_IF(src_mtl == nullptr || dst_mtl == nullptr);
+		command.MetalSession()->CopyBuffer(dst_mtl->NativeHandle(), destination_offset,
+		                                   src_mtl->NativeHandle(), source_offset, size);
+		return;
+	}
+#endif
 	const vk::BufferMemoryBarrier before[] = {
 	    source.Barrier(source_offset, size, source_before, vk::AccessFlagBits::eTransferRead),
 	    Barrier(destination_offset, size, destination_before, vk::AccessFlagBits::eTransferWrite),
@@ -198,6 +241,16 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	}
 	auto& command = Scheduler().Current();
 	command.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics->use_metal) {
+		EXIT_IF(m_metal_buffer == nullptr);
+		std::string err;
+		const bool  ok = command.MetalSession()->FillBuffer32(
+		    m_graphics->metal_device, *m_metal_buffer, offset, size, value, &err);
+		EXIT_NOT_IMPLEMENTED(!ok);
+		return;
+	}
+#endif
 	const auto before =
 	    Barrier(offset, size, vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
 	            vk::AccessFlagBits::eTransferWrite);

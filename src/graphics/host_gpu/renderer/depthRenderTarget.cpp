@@ -17,6 +17,11 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalHandles.h"
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -387,10 +392,56 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 
 	auto& scheduler = m_context.GetCommandScheduler();
 	scheduler.EndRendering();
-	const auto command = scheduler.Current().Handle();
 	const ImageSubresourceRange range {read_desc.view_info.base_level, 1,
 	                                  read_desc.view_info.base_layer,
 	                                  read_desc.view_info.layer_count};
+#if defined(__APPLE__)
+	if (m_context.GetGraphics().use_metal) {
+		auto* session = scheduler.Current().MetalSession();
+		EXIT_IF(session == nullptr || source.backing.metal_texture == nullptr ||
+		        destination.backing.metal_texture == nullptr);
+		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
+		               range, nullptr);
+		destination.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
+		                    range, nullptr);
+		const auto layout = MetalGetFormatLayout(source.backing.format);
+		const bool both_or_single = !layout.has_stencil || (depth_copy && stencil_copy) ||
+		                            !layout.is_depth;
+		const uint32_t width  = write_desc.info.extent.width;
+		const uint32_t height = write_desc.info.extent.height;
+		if (both_or_single) {
+			for (uint32_t l = 0; l < range.layer_count; ++l) {
+				session->CopyTextureRegion(
+				    source.backing.metal_texture->NativeHandle(), range.base_layer + l,
+				    range.base_level, 0, 0, 0, destination.backing.metal_texture->NativeHandle(),
+				    range.base_layer + l, range.base_level, 0, 0, 0, width, height, 1);
+			}
+		} else {
+			const uint32_t bpp         = stencil_copy ? 1u : 4u;
+			const uint32_t blit_option = stencil_copy ? 2u : 1u;
+			const uint64_t row_bytes   = uint64_t {width} * bpp;
+			const uint64_t layer_bytes = row_bytes * height;
+			const uint64_t total_bytes = layer_bytes * range.layer_count;
+			auto& staging = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::DeviceLocal);
+			const auto [mapped, offset] = staging.Map(total_bytes, 16, false);
+			static_cast<void>(mapped);
+			auto* mtl_buf = ToMetalBuffer(staging.Handle());
+			EXIT_IF(mtl_buf == nullptr);
+			for (uint32_t l = 0; l < range.layer_count; ++l) {
+				session->CopyTextureToBufferRegion(
+				    source.backing.metal_texture->NativeHandle(), range.base_level,
+				    range.base_layer + l, 0, 0, 0, width, height, 1, mtl_buf->NativeHandle(),
+				    offset + l * layer_bytes, row_bytes, layer_bytes, blit_option);
+				session->CopyBufferToTextureRegion(
+				    mtl_buf->NativeHandle(), offset + l * layer_bytes, row_bytes, layer_bytes,
+				    destination.backing.metal_texture->NativeHandle(), range.base_level,
+				    range.base_layer + l, 0, 0, 0, width, height, 1, blit_option);
+			}
+		}
+		return true;
+	}
+#endif
+	const auto command = scheduler.Current().Handle();
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 	               range, command);
 	destination.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,

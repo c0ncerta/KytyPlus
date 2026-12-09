@@ -3,8 +3,12 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <atomic>
+#include <memory>
 
 namespace Libs::Graphics {
 
@@ -27,15 +31,23 @@ public:
 		return m_current_tick.fetch_add(1, std::memory_order_release);
 	}
 	[[nodiscard]] vk::Semaphore Handle() const noexcept { return m_semaphore; }
+#if defined(__APPLE__)
+	[[nodiscard]] const MetalTimelineEvent* MetalHandle() const noexcept {
+		return m_metal_event.get();
+	}
+#endif
 
 	void Refresh();
 	void Wait(uint64_t tick);
 
 private:
-	GraphicContext&       m_graphics;
-	vk::Semaphore         m_semaphore = nullptr;
-	std::atomic<uint64_t> m_gpu_tick {0};
-	std::atomic<uint64_t> m_current_tick {1};
+	GraphicContext&                       m_graphics;
+	vk::Semaphore                         m_semaphore = nullptr;
+#if defined(__APPLE__)
+	std::unique_ptr<MetalTimelineEvent>   m_metal_event;
+#endif
+	std::atomic<uint64_t>                 m_gpu_tick {0};
+	std::atomic<uint64_t>                 m_current_tick {1};
 };
 
 } // namespace Libs::Graphics

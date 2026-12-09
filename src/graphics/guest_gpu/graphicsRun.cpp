@@ -10,9 +10,13 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalRuntime.h"
+#endif
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/shader.h"
@@ -57,6 +61,322 @@ static bool GraphicsRunDebugDumpEnabled() {
 	return Config::GraphicsDebugDumpEnabled() &&
 	       Config::GetPrintfDirection() != Config::LogDirection::Silent;
 }
+
+namespace {
+
+struct ComputeScanState {
+	HW::Shader       sh;
+	uint64_t         dispatch_indirect_base = 0;
+	HW::UserSgprType user_data_marker       = HW::UserSgprType::Unknown;
+};
+
+struct ScannedComputeDispatch {
+	HW::ComputeShaderInfo  cs_regs {};
+	ShaderComputeInputInfo input_info {};
+};
+
+bool TryProbeGuestRangeReadable(uint64_t addr, uint64_t size_bytes) {
+	if (addr == 0 || size_bytes == 0) {
+		return false;
+	}
+	uint32_t word = 0;
+	for (uint64_t off = 0; off < size_bytes; off += 4096ull) {
+		const uint64_t chunk = std::min<uint64_t>(sizeof(word), size_bytes - off);
+		if (!Libs::LibKernel::Memory::TryReadBufferBacking(addr + off, &word, chunk)) {
+			return false;
+		}
+	}
+	if (size_bytes > sizeof(word)) {
+		if (!Libs::LibKernel::Memory::TryReadBufferBacking(
+		        addr + size_bytes - sizeof(word), &word, sizeof(word))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void ApplyScanShRegister(ComputeScanState& state, uint32_t cmd_offset, uint32_t value,
+                         HW::UserSgprType marker) {
+	if (cmd_offset >= Pm4::COMPUTE_USER_DATA_0 && cmd_offset <= Pm4::COMPUTE_USER_DATA_15) {
+		state.sh.SetCsUserSgpr(cmd_offset - Pm4::COMPUTE_USER_DATA_0, value, marker);
+		return;
+	}
+	auto cs_regs = state.sh.GetCs().cs_regs;
+	if (TryDecodeCsRegisterValue(cs_regs, cmd_offset, value)) {
+		state.sh.SetCsShader(cs_regs);
+	}
+}
+
+void AppendUniqueScannedCompute(std::vector<ScannedComputeDispatch>& out,
+                                const HW::ComputeShaderInfo&       cs_info,
+                                const ShaderComputeInputInfo&      input_info) {
+	constexpr size_t MaxLookaheadDispatches = 64u;
+	if (out.size() >= MaxLookaheadDispatches || cs_info.cs_regs.data_addr == 0) {
+		return;
+	}
+	const uint32_t sgpr_cnt = std::min<uint32_t>(cs_info.cs_regs.user_sgpr,
+	                                             HW::UserSgprInfo::SGPRS_MAX);
+	for (const auto& existing: out) {
+		const auto& ea = existing.cs_regs.cs_regs;
+		const auto& eb = cs_info.cs_regs;
+		if (ea.data_addr != eb.data_addr || ea.vgprs != eb.vgprs || ea.priority != eb.priority ||
+		    ea.float_mode != eb.float_mode || ea.dx10_clamp != eb.dx10_clamp ||
+		    ea.debug_mode != eb.debug_mode || ea.ieee_mode != eb.ieee_mode ||
+		    ea.fp16_overflow != eb.fp16_overflow ||
+		    ea.threadgroup_configuration != eb.threadgroup_configuration ||
+		    ea.require_forward_progress != eb.require_forward_progress ||
+		    ea.scratch_en != eb.scratch_en || ea.user_sgpr != eb.user_sgpr ||
+		    ea.tgid_x_en != eb.tgid_x_en || ea.tgid_y_en != eb.tgid_y_en ||
+		    ea.tgid_z_en != eb.tgid_z_en || ea.tg_size_en != eb.tg_size_en ||
+		    ea.tidig_comp_cnt != eb.tidig_comp_cnt || ea.lds_size != eb.lds_size ||
+		    ea.shared_vgprs != eb.shared_vgprs || ea.num_thread_x != eb.num_thread_x ||
+		    ea.num_thread_y != eb.num_thread_y || ea.num_thread_z != eb.num_thread_z ||
+		    ea.wave_size != eb.wave_size) {
+			continue;
+		}
+		if (existing.input_info.async_compute != input_info.async_compute ||
+		    existing.input_info.dispatch_thread_dimensions !=
+		        input_info.dispatch_thread_dimensions ||
+		    existing.input_info.indirect_args_address != input_info.indirect_args_address) {
+			continue;
+		}
+		if (input_info.dispatch_thread_dimensions &&
+		    !std::ranges::equal(existing.input_info.workgroup_counts,
+		                        input_info.workgroup_counts)) {
+			continue;
+		}
+		bool same_sgprs = true;
+		for (uint32_t i = 0; i < sgpr_cnt; ++i) {
+			if (existing.cs_regs.cs_user_sgpr.value[i] != cs_info.cs_user_sgpr.value[i] ||
+			    existing.cs_regs.cs_user_sgpr.type[i] != cs_info.cs_user_sgpr.type[i]) {
+				same_sgprs = false;
+				break;
+			}
+		}
+		if (same_sgprs) {
+			return;
+		}
+	}
+	out.push_back({cs_info, input_info});
+}
+
+void ScanComputeDispatches(ComputeScanState& state,
+                           std::span<const Pm4Execution::BufferCursor> initial_stack,
+                           bool async_compute, std::vector<ScannedComputeDispatch>& out) {
+	if (initial_stack.empty()) {
+		return;
+	}
+	std::vector<Pm4Execution::BufferCursor> stack(initial_stack.begin(), initial_stack.end());
+	constexpr size_t                        MaxPackets    = 16384u;
+	constexpr size_t                        MaxStackDepth = 8u;
+	size_t                                  packets       = 0;
+
+	auto record_direct = [&](uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
+		if (x == 0 || y == 0 || z == 0 || state.sh.GetCs().cs_regs.data_addr == 0) {
+			return;
+		}
+		HW::ComputeShaderInfo cs_info = state.sh.GetCs();
+		cs_info.cs_regs.wave_size     = Pm4::ComputeWaveSize(mode);
+
+		ShaderComputeInputInfo input_info {};
+		input_info.async_compute              = async_compute;
+		const bool use_thread_dims            = (mode & (1u << 5u)) != 0;
+		input_info.dispatch_thread_dimensions = use_thread_dims;
+		input_info.workgroup_counts[0]        = x;
+		input_info.workgroup_counts[1]        = y;
+		input_info.workgroup_counts[2]        = z;
+		if (use_thread_dims) {
+			const uint32_t group_sizes[] = {cs_info.cs_regs.num_thread_x,
+			                                cs_info.cs_regs.num_thread_y,
+			                                cs_info.cs_regs.num_thread_z};
+			for (uint32_t axis = 0; axis < 3u; ++axis) {
+				const uint32_t gsz                 = std::max(group_sizes[axis], 1u);
+				const uint32_t threads             = input_info.workgroup_counts[axis];
+				input_info.workgroup_counts[axis] = threads / gsz + (threads % gsz != 0u);
+			}
+		}
+		AppendUniqueScannedCompute(out, cs_info, input_info);
+	};
+
+	while (!stack.empty() && packets < MaxPackets && out.size() < 64u) {
+		auto& cursor = stack.back();
+		if (cursor.offset_dw >= cursor.commands.size()) {
+			stack.pop_back();
+			continue;
+		}
+		const uint32_t remaining =
+		    static_cast<uint32_t>(cursor.commands.size()) - cursor.offset_dw;
+		const uint32_t* packet = cursor.commands.data() + cursor.offset_dw;
+		const uint32_t  hdr    = packet[0];
+		if (hdr == 0x80000000u || ((hdr >> 30u) & 0x3u) == 2u || Pm4::PacketSizeDw(hdr) == 1u) {
+			cursor.offset_dw++;
+			continue;
+		}
+		if (((hdr >> 30u) & 0x3u) != 3u) {
+			break;
+		}
+		const uint32_t len = KYTY_PM4_LEN(hdr);
+		if (len < 2u || len > remaining) {
+			break;
+		}
+		++packets;
+		const uint32_t  opcode = (hdr >> 8u) & 0xffu;
+		const uint32_t* body   = packet + 1;
+		const uint32_t  body_n = len - 1u;
+
+		switch (opcode) {
+			case Pm4::IT_NOP: {
+				const uint32_t r = KYTY_PM4_R(hdr);
+				if (r == Pm4::R_ZERO) {
+					if (body_n >= 1u && (body[0] & 0xffff0000u) == 0x68750000u) {
+						if (body[0] == 0x68750004u) {
+							state.user_data_marker = HW::UserSgprType::Vsharp;
+						} else if (body[0] == 0x6875000du) {
+							state.user_data_marker = HW::UserSgprType::Region;
+						}
+					}
+				} else if (r == Pm4::R_DISPATCH_RESET) {
+					state = ComputeScanState {};
+				}
+				break;
+			}
+			case Pm4::IT_SET_BASE: {
+				if (len == 4u && (body[0] & 0xfu) == 1u && ((hdr >> 1u) & 0x3u) == 1u) {
+					state.dispatch_indirect_base =
+					    (body[1] & ~0x7ull) | (static_cast<uint64_t>(body[2] & 0xffffu) << 32u);
+				}
+				break;
+			}
+			case Pm4::IT_SET_SH_REG: {
+				if (body_n >= 1u && body[0] != Pm4::SH_NOP && body[0] < Pm4::SH_NUM) {
+					const uint32_t reg_start    = body[0];
+					const uint32_t num_vals     = len - 2u;
+					const auto     saved_marker = state.user_data_marker;
+					bool           touched_sgpr = false;
+					for (uint32_t i = 0; i < num_vals; ++i) {
+						const uint32_t reg = reg_start + i;
+						if (reg >= Pm4::SH_NUM) {
+							break;
+						}
+						if (reg >= Pm4::COMPUTE_USER_DATA_0 &&
+						    reg <= Pm4::COMPUTE_USER_DATA_15) {
+							touched_sgpr = true;
+						}
+						ApplyScanShRegister(state, reg, body[1u + i], saved_marker);
+					}
+					if (touched_sgpr) {
+						state.user_data_marker = HW::UserSgprType::Unknown;
+					}
+				}
+				break;
+			}
+			case Pm4::IT_SET_SH_REG_INDIRECT: {
+				if (len == 5u) {
+					const uint64_t addr = (static_cast<uint64_t>(body[0]) & 0xfffffffcu) |
+					                      (static_cast<uint64_t>(body[1]) << 32u);
+					const uint32_t num_regs = body[3] & 0x3fffu;
+					if (addr != 0 && num_regs > 0 && num_regs <= 256u) {
+						std::vector<uint32_t> pairs(static_cast<size_t>(num_regs) * 2u);
+						if (Libs::LibKernel::Memory::TryReadBufferBacking(
+						        addr, pairs.data(), pairs.size() * sizeof(uint32_t))) {
+							for (uint32_t i = 0; i < num_regs; ++i) {
+								const uint32_t raw    = pairs[i * 2u];
+								const uint32_t offset = raw & ~0x70000000u;
+								const uint32_t val    = pairs[i * 2u + 1u];
+								if (raw == 0xffffffffu || offset == Pm4::SH_NOP ||
+								    offset >= Pm4::SH_NUM) {
+									continue;
+								}
+								ApplyScanShRegister(state, offset, val, state.user_data_marker);
+								if (offset >= Pm4::COMPUTE_USER_DATA_0 &&
+								    offset <= Pm4::COMPUTE_USER_DATA_15) {
+									state.user_data_marker = HW::UserSgprType::Unknown;
+								}
+							}
+						}
+					}
+				}
+				break;
+			}
+			case Pm4::IT_COND_EXEC: {
+				if (body_n >= 4u) {
+					const uint64_t addr = (static_cast<uint64_t>(body[1]) << 32u) |
+					                      (body[0] & 0xfffffffcu);
+					const uint32_t exec_count = body[3] & 0x3fffu;
+					uint32_t       cond_val   = 0;
+					if (!Libs::LibKernel::Memory::TryReadBufferBacking(addr, &cond_val,
+					                                                   sizeof(cond_val))) {
+						return;
+					}
+					if (cond_val == 0 && len + exec_count <= remaining) {
+						cursor.offset_dw += len + exec_count;
+						continue;
+					}
+				}
+				break;
+			}
+			case Pm4::IT_INDIRECT_BUFFER: {
+				cursor.offset_dw += len;
+				if (len == 4u) {
+					const uint64_t addr =
+					    body[0] | (static_cast<uint64_t>(body[1]) << 32u);
+					const uint32_t control = body[2];
+					const uint32_t ndw     = control & 0xfffffu;
+					const bool     chain   = (control & (1u << 20u)) != 0;
+					if (addr != 0 && ndw > 0 && ndw <= 0x40000u &&
+					    TryProbeGuestRangeReadable(addr, static_cast<uint64_t>(ndw) * 4ull)) {
+						const auto sub = std::span<const uint32_t>(
+						    reinterpret_cast<const uint32_t*>(addr), ndw);
+						if (chain) {
+							cursor.commands  = sub;
+							cursor.offset_dw = 0;
+						} else if (stack.size() < MaxStackDepth) {
+							stack.push_back({sub, 0});
+						}
+					}
+				}
+				continue;
+			}
+			case Pm4::IT_DISPATCH_DIRECT: {
+				if (len == 5u) {
+					record_direct(body[0], body[1], body[2], body[3]);
+				}
+				break;
+			}
+			case Pm4::IT_DISPATCH_INDIRECT: {
+				if (hdr == 0xc0011600u || hdr == 0xc0021600u) {
+					const uint64_t args_addr =
+					    hdr == 0xc0021600u
+					        ? (body[0] | (static_cast<uint64_t>(body[1]) << 32u))
+					        : (state.dispatch_indirect_base + body[0]);
+					const uint32_t mode = hdr == 0xc0021600u ? body[2] : body[1];
+					if (args_addr != 0 && (args_addr & 3u) == 0 &&
+					    state.sh.GetCs().cs_regs.data_addr != 0) {
+						if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+							uint32_t xyz[3] {};
+							if (Libs::LibKernel::Memory::TryReadBufferBacking(
+							        args_addr, xyz, sizeof(xyz))) {
+								record_direct(xyz[0], xyz[1], xyz[2], mode);
+							}
+						} else {
+							HW::ComputeShaderInfo cs_info = state.sh.GetCs();
+							cs_info.cs_regs.wave_size     = Pm4::ComputeWaveSize(mode);
+							ShaderComputeInputInfo input_info {};
+							input_info.async_compute         = async_compute;
+							input_info.indirect_args_address = args_addr;
+							AppendUniqueScannedCompute(out, cs_info, input_info);
+						}
+					}
+				}
+				break;
+			}
+			default: break;
+		}
+		cursor.offset_dw += len;
+	}
+}
+
+} // namespace
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -449,6 +769,7 @@ void GuestGpu::ThreadRun(void* data) {
 	for (;;) {
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
+		std::vector<QueuedScanSlice> queued_slices;
 		bool                         has_submission = false;
 		bool                         should_stop    = false;
 		{
@@ -493,6 +814,24 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				gpu->m_processing = true;
 				has_submission    = true;
+				if (submission.type == SubmissionType::Graphics ||
+				    submission.type == SubmissionType::Compute) {
+					for (uint32_t qoff = 0; qoff < QueueCount && queued_slices.size() < 16u;
+					     ++qoff) {
+						const auto qid = (gpu->m_next_queue + qoff) % QueueCount;
+						for (const auto& qsub: gpu->m_queues[qid]) {
+							if (qsub.blocked || qsub.started ||
+							    (qsub.type != SubmissionType::Graphics &&
+							     qsub.type != SubmissionType::Compute)) {
+								continue;
+							}
+							queued_slices.push_back({qsub.queue_id, qsub.commands});
+							if (queued_slices.size() >= 16u) {
+								break;
+							}
+						}
+					}
+				}
 			}
 		}
 		if (should_stop) {
@@ -515,6 +854,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 
 		EXIT_IF(!has_submission);
+		gpu->PrewarmPendingCompute(submission, queued_slices);
 		const bool complete = gpu->Process(submission);
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
@@ -534,6 +874,82 @@ void GuestGpu::ThreadRun(void* data) {
 			gpu->m_idle.SignalAll();
 		}
 	}
+}
+
+void GuestGpu::PrewarmPendingCompute(const Submission&                submission,
+                                     std::span<const QueuedScanSlice> queued) {
+	if (!m_renderer.GetGraphics().use_metal) {
+		return;
+	}
+	if (submission.type != SubmissionType::Graphics &&
+	    submission.type != SubmissionType::Compute && queued.empty()) {
+		return;
+	}
+
+	struct QueueScanEntry {
+		uint32_t         queue_id = 0;
+		ComputeScanState state;
+	};
+	std::vector<QueueScanEntry> queue_states;
+	queue_states.reserve(4u);
+
+	auto get_queue_state = [&](uint32_t qid) -> ComputeScanState& {
+		for (auto& entry: queue_states) {
+			if (entry.queue_id == qid) {
+				return entry.state;
+			}
+		}
+		auto& cp = GetProcessor(qid);
+		queue_states.push_back(
+		    {qid,
+		     ComputeScanState {
+		         .sh                     = cp.GetShCtx(),
+		         .dispatch_indirect_base = cp.GetDispatchIndirectArgsBaseAddress(),
+		         .user_data_marker       = cp.GetUserDataMarker(),
+		     }});
+		return queue_states.back().state;
+	};
+
+	std::vector<ScannedComputeDispatch> scanned;
+	scanned.reserve(16u);
+
+	if ((submission.type == SubmissionType::Graphics ||
+	     submission.type == SubmissionType::Compute) &&
+	    !submission.command_complete) {
+		auto& state = get_queue_state(submission.queue_id);
+		if (!submission.command_execution.BufferStack().empty()) {
+			ScanComputeDispatches(state, submission.command_execution.BufferStack(),
+			                      submission.queue_id >= 1u, scanned);
+		} else if (!submission.commands.empty()) {
+			const Pm4Execution::BufferCursor root {submission.commands, 0};
+			ScanComputeDispatches(state, std::span {&root, 1u}, submission.queue_id >= 1u,
+			                      scanned);
+		}
+	}
+
+	for (const auto& slice: queued) {
+		if (scanned.size() >= 64u) {
+			break;
+		}
+		if (slice.commands.empty()) {
+			continue;
+		}
+		auto&                              state = get_queue_state(slice.queue_id);
+		const Pm4Execution::BufferCursor root {slice.commands, 0};
+		ScanComputeDispatches(state, std::span {&root, 1u}, slice.queue_id >= 1u, scanned);
+	}
+
+	if (scanned.size() < 2u) {
+		return;
+	}
+
+	static const HW::ShaderRegisters                   kEmptyShRegs {};
+	std::vector<PipelineCache::PrewarmComputeRequest>  requests;
+	requests.reserve(scanned.size());
+	for (const auto& item: scanned) {
+		requests.push_back({&item.cs_regs, &kEmptyShRegs, item.input_info});
+	}
+	m_renderer.GetPipelineCache().PrewarmComputePipelines(requests);
 }
 
 bool GuestGpu::Process(Submission& submission) {
@@ -1223,6 +1639,16 @@ void CommandProcessor::WriteAtEndOfPipe64(uint32_t cache_policy, uint32_t event_
 
 void CommandProcessor::EmitGlobalBarrier() {
 	Common::LockGuard lock(m_renderer.GetMutex());
+
+#if defined(__APPLE__)
+	if (m_renderer.GetGraphics().use_metal) {
+		GetScheduler().EndRendering();
+		if (auto* session = CurrentBuffer().MetalSession(); session != nullptr) {
+			session->EndActiveEncoder();
+		}
+		return;
+	}
+#endif
 
 	vk::MemoryBarrier2 barrier {};
 	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;

@@ -7,14 +7,20 @@
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/shader.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalShaderAbi.h"
+#endif
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -22,12 +28,18 @@ struct GraphicContext;
 struct RenderColorInfo;
 struct RenderDepthInfo;
 class CommandBuffer;
+#if defined(__APPLE__)
+class MetalComputePipeline;
+class MetalPipelineBinaryArchive;
+class MetalRenderPipeline;
+#endif
 
 namespace HW {
 class Context;
 class Shader;
 class UserConfig;
 struct ComputeShaderInfo;
+struct ShaderRegisters;
 } // namespace HW
 
 #pragma pack(push, 1)
@@ -93,11 +105,28 @@ struct PipelineVertexInputState {
 	bool operator==(const PipelineVertexInputState&) const = default;
 };
 
+#if defined(__APPLE__)
+struct MetalShaderVariants {
+	std::vector<uint32_t>                                      spirv;
+	uint32_t                                                   flat_alias_locations_mask = 0;
+	std::array<std::optional<MetalAbiTranslatedShader>, 4>     variants;
+};
+#endif
+
 struct ShaderProgram {
 	uint64_t         id     = 0;
 	vk::ShaderModule module = nullptr;
+#if defined(__APPLE__)
+	std::shared_ptr<MetalShaderVariants> metal_data;
+#endif
 
-	explicit operator bool() const { return id != 0 && module != nullptr; }
+	explicit operator bool() const {
+#if defined(__APPLE__)
+		return id != 0 && (module != nullptr || metal_data != nullptr);
+#else
+		return id != 0 && module != nullptr;
+#endif
+	}
 };
 
 // The owning renderer serializes access, including saves while the GPU is running.
@@ -109,10 +138,31 @@ public:
 	void Save();
 
 	struct Pipeline {
+		Pipeline() = default;
+		~Pipeline();
+		KYTY_CLASS_NO_COPY(Pipeline);
+
 		vk::PipelineLayout      pipeline_layout       = nullptr;
 		vk::Pipeline            pipeline              = nullptr;
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
 		bool                    uses_push_descriptors = false;
+#if defined(__APPLE__)
+		std::unique_ptr<MetalRenderPipeline>  metal_render;
+		std::unique_ptr<MetalComputePipeline> metal_compute;
+		const MetalAbiTranslatedShader*       metal_vs                = nullptr;
+		const MetalAbiTranslatedShader*       metal_fs                = nullptr;
+		const MetalAbiTranslatedShader*       metal_cs                = nullptr;
+		std::optional<MetalAbiTranslatedShader> metal_vs_override;
+		std::optional<MetalAbiTranslatedShader> metal_fs_override;
+		uint32_t                              metal_primitive_type    = 3; // MTLPrimitiveTypeTriangle
+		uint32_t                              metal_cull_mode         = 0;
+		uint32_t                              metal_front_facing      = 0;
+		bool                                  metal_cull_all          = false;
+		bool                                  metal_wireframe         = false;
+		bool                                  metal_depth_clip        = true;
+		bool                                  metal_flip_vert_y       = false;
+		bool                                  metal_rect_list         = false;
+#endif
 	};
 
 	struct GraphicsPrograms {
@@ -139,8 +189,15 @@ public:
 	                              CommandBuffer& command, const ShaderPixelInputInfo* ps_input_info,
 	                              vk::PrimitiveTopology topology, bool primitive_restart_enable,
 	                              const GraphicsPrograms& programs);
+	struct PrewarmComputeRequest {
+		const HW::ComputeShaderInfo* cs_regs    = nullptr;
+		const HW::ShaderRegisters*   sh_regs    = nullptr;
+		ShaderComputeInputInfo       input_info {};
+	};
+
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	                             const ShaderProgram&          compute_program);
+	void      PrewarmComputePipelines(std::span<const PrewarmComputeRequest> requests);
 
 private:
 	struct ProgramCache;
@@ -151,8 +208,16 @@ private:
 		uint64_t                 ps_shader_id = 0;
 		PipelineVertexInputState vertex_input;
 		PipelineStaticParameters static_params;
+#if defined(__APPLE__)
+		bool                     metal_flip_y = false;
+#endif
 
 		bool operator==(const GraphicsPipelineKey& other) const {
+#if defined(__APPLE__)
+			if (metal_flip_y != other.metal_flip_y) {
+				return false;
+			}
+#endif
 			return rendering == other.rendering && vertex_shader_ids == other.vertex_shader_ids &&
 			       ps_shader_id == other.ps_shader_id && vertex_input == other.vertex_input &&
 			       static_params == other.static_params;
@@ -176,6 +241,12 @@ private:
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
+#if defined(__APPLE__)
+	std::unique_ptr<MetalPipelineBinaryArchive> m_metal_binary_archive;
+	std::filesystem::path                       m_metal_meta_path;
+	std::chrono::steady_clock::time_point       m_next_metal_cache_save;
+	uint64_t                                    m_metal_saved_add_count = 0;
+#endif
 	std::unordered_map<GraphicsPipelineKey, std::unique_ptr<Pipeline>, GraphicsPipelineKeyHash>
 	                                                        m_graphics_pipelines;
 	std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
@@ -192,10 +263,25 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache);
+                            vk::PipelineCache                      driver_cache
+#if defined(__APPLE__)
+                            , MetalPipelineBinaryArchive*          metal_cache = nullptr
+#endif
+);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
-                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache);
+                            const ShaderProgram& compute_program, vk::PipelineCache driver_cache
+#if defined(__APPLE__)
+                            , MetalPipelineBinaryArchive*          metal_cache = nullptr
+#endif
+);
+
+#if defined(__APPLE__)
+[[nodiscard]] MetalAbiTranslatedShader TranslateMetalAbiVariant(
+    std::span<const uint32_t> spirv, bool flip_vert_y, bool fixup_clipspace, uint64_t shader_id);
+[[nodiscard]] const MetalAbiTranslatedShader& GetOrTranslateMetalShader(
+    const ShaderProgram& program, bool flip_vert_y, bool fixup_clipspace);
+#endif
 
 } // namespace Libs::Graphics
 

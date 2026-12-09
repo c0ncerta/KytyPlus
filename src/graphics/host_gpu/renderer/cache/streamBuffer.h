@@ -4,8 +4,12 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -43,6 +47,9 @@ public:
 	KYTY_CLASS_NO_COPY(Buffer);
 
 	[[nodiscard]] vk::Buffer         Handle() const noexcept { return m_buffer; }
+#if defined(__APPLE__)
+	[[nodiscard]] MetalBuffer*       Metal() const noexcept { return m_metal_buffer.get(); }
+#endif
 	[[nodiscard]] uint64_t           Size() const noexcept { return m_size; }
 	[[nodiscard]] std::span<uint8_t> Mapped() const noexcept { return m_mapped; }
 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
@@ -89,6 +96,9 @@ private:
 	vk::DeviceAddress             m_device_address = 0;
 	vk::Buffer                    m_buffer     = nullptr;
 	VmaAllocation                 m_allocation = nullptr;
+#if defined(__APPLE__)
+	std::unique_ptr<MetalBuffer>  m_metal_buffer;
+#endif
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;

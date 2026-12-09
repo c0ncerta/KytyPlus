@@ -20,10 +20,20 @@ constexpr std::array DescriptorPoolSizes = {
 
 DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
     : m_graphics(graphics), m_master_semaphore(master_semaphore) {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return;
+	}
+#endif
 	CreateDescriptorPool();
 }
 
 DescriptorHeap::~DescriptorHeap() {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return;
+	}
+#endif
 	m_graphics.device.destroyDescriptorPool(m_current_pool, nullptr);
 	for (const auto& [pool, tick]: m_pending_pools) {
 		m_master_semaphore.Wait(tick);
@@ -33,6 +43,11 @@ DescriptorHeap::~DescriptorHeap() {
 
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	KYTY_PROFILER_FUNCTION();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return nullptr;
+	}
+#endif
 	EXIT_IF(layout == nullptr);
 
 	auto& batch = m_sets[layout];

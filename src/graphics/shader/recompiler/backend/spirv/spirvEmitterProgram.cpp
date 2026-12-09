@@ -763,6 +763,7 @@ void EmitProgram(EmitterState& state) {
 	}
 	DefineGetBdaPointer(state);
 	DefineIndirectBufferLoads(ctx);
+	DefineIndirectBufferStores(ctx);
 	DefineIndirectBufferFormats(ctx);
 	DefineBvhIntersect(state);
 	if (program.info.uses_swizzle) {
@@ -770,6 +771,10 @@ void EmitProgram(EmitterState& state) {
 		if (state.lane_count == 2) {
 			high.scratch_u32_variable = state.builder.AllocateId();
 		}
+	}
+	if (state.needs_lds_atomic64_locks) {
+		state.lds_atomic64_done_variable   = state.builder.AllocateId();
+		state.lds_atomic64_result_variable = state.builder.AllocateId();
 	}
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state),
 	                          state.mesh_guest_func != 0 ? state.mesh_guest_func : state.main_func,
@@ -787,6 +792,17 @@ void EmitProgram(EmitterState& state) {
 			    spv::OpVariable,
 			    TypeU32ArrayPointer(state, spv::StorageClassFunction, state.program.scratch_dwords),
 			    state.scratch_variable[half], spv::StorageClassFunction);
+		}
+	}
+	if (state.program.vector_bank_dwords != 0u) {
+		const auto array_type = state.builder.Type(
+		    spv::OpTypeArray, TypeU32(state),
+		    ConstantU32(state, std::max(state.program.vector_bank_dwords, 1u)));
+		const auto ptr_type  = TypePointer(state, spv::StorageClassFunction, array_type);
+		const auto zero_init = state.builder.Constant(spv::OpConstantNull, array_type);
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			state.builder.AddFunction(spv::OpVariable, ptr_type, state.vector_bank_variable[half],
+			                          spv::StorageClassFunction, zero_init);
 		}
 	}
 	if (state.pixel_valid_mask_variable != 0) {
@@ -814,6 +830,14 @@ void EmitProgram(EmitterState& state) {
 			                          lane.scratch_u32_variable, spv::StorageClassFunction);
 		}
 	}
+	if (state.lds_atomic64_done_variable != 0) {
+		state.builder.AddFunction(spv::OpVariable,
+		                          TypePointer(state, spv::StorageClassFunction, TypeBool(state)),
+		                          state.lds_atomic64_done_variable, spv::StorageClassFunction);
+		state.builder.AddFunction(spv::OpVariable,
+		                          TypePointer(state, spv::StorageClassFunction, TypeU64(state)),
+		                          state.lds_atomic64_result_variable, spv::StorageClassFunction);
+	}
 	if (state.gds_variable != 0) {
 		state.gds_length = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), state.gds_length,
@@ -835,6 +859,27 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryOffsets(state);
+	if (state.needs_lds_atomic64_locks && !program.blocks.empty()) {
+		const auto tid = EmitLocalInvocationIndex(state);
+		EmitIfCondition(state,
+		                Binary(state, spv::OpIEqual, TypeBool(state), tid, ConstantU32(state, 0)),
+		                [&]() {
+			                const auto ptr_type =
+			                    TypeU32ElementPointer(state, spv::StorageClassWorkgroup);
+			                for (uint32_t i = 0; i < 16u; ++i) {
+				                const auto ptr = state.builder.AllocateId();
+				                state.builder.AddFunction(spv::OpAccessChain, ptr_type, ptr,
+				                                          state.lds_atomic64_locks_variable,
+				                                          ConstantU32(state, i));
+				                state.builder.AddFunction(spv::OpStore, ptr, ConstantU32(state, 0));
+			                }
+		                });
+		state.builder.AddFunction(
+		    spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
+		    ConstantU32(state, spv::ScopeWorkgroup),
+		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask |
+		                           spv::MemorySemanticsWorkgroupMemoryMask));
+	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {

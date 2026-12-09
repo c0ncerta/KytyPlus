@@ -1,4 +1,4 @@
-﻿#include "graphics/presentation/window.h"
+#include "graphics/presentation/window.h"
 
 #include <SDL3/SDL.h>
 
@@ -21,6 +21,11 @@
 #include "graphics/presentation/performanceHud.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
+#if defined(__APPLE__)
+#include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
+#include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
+#include "graphics/metal/metalShaderTranslator.h"
+#endif
 #include "kytyGitVersion.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
@@ -366,6 +371,11 @@ void WindowContext::Resize(int new_width, int new_height) {
 	Common::LockGuard lock(mutex);
 	graphic_ctx.screen_width  = static_cast<uint32_t>(new_width);
 	graphic_ctx.screen_height = static_cast<uint32_t>(new_height);
+#if defined(__APPLE__)
+	if (metal_backend != nullptr) {
+		metal_backend->Resize(graphic_ctx.screen_width, graphic_ctx.screen_height);
+	}
+#endif
 }
 
 void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
@@ -783,23 +793,6 @@ static void WindowCreate(WindowContext& context) {
 
 	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled());
 #if defined(__APPLE__)
-	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
-	// MoltenVK loader before calling SDL_CreateWindow. Keep an explicit user
-	// override, and fall back to SDL's normal loader search when no bundle is present.
-	if (std::getenv("SDL_VULKAN_LIBRARY") == nullptr) {
-		if (const char* base_path = SDL_GetBasePath(); base_path != nullptr) {
-			const std::string base_path_str = base_path;
-			std::string moltenvk_path = base_path_str + "libMoltenVK.dylib";
-			if (!Common::File::IsFileExisting(moltenvk_path)) {
-				moltenvk_path = base_path_str + "../Frameworks/libMoltenVK.dylib";
-			}
-			if (Common::File::IsFileExisting(moltenvk_path) &&
-			    SDL_setenv_unsafe("SDL_VULKAN_LIBRARY", moltenvk_path.c_str(), 0) == 0) {
-				LOGF("Vulkan loader: %s\n", moltenvk_path.c_str());
-			}
-		}
-	}
-
 	// macOS 26 window chrome (CoreUI asset decode, SwiftUI titlebar) has been observed
 	// throwing NSExceptions under Rosetta during the first CATransaction commit. A
 	// borderless window skips that machinery entirely.
@@ -820,7 +813,11 @@ static void WindowCreate(WindowContext& context) {
 }
 
 uint32_t WindowContext::InitialWindowFlags(bool fullscreen) noexcept {
+#if defined(__APPLE__)
+	auto flags = static_cast<uint32_t>(SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE);
+#else
 	auto flags = static_cast<uint32_t>(SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+#endif
 	if (fullscreen) {
 		flags |= static_cast<uint32_t>(SDL_WINDOW_FULLSCREEN);
 	}
@@ -837,7 +834,11 @@ Presenter& WindowInit(uint32_t width, uint32_t height) {
 	window->graphic_ctx.screen_height = height;
 
 	WindowCreate(*window);
+#if defined(__APPLE__)
+	window->CreateMetal();
+#else
 	window->CreateVulkan();
+#endif
 	auto& presenter = *window->presenter;
 	g_window        = std::move(window);
 	return presenter;
@@ -859,6 +860,104 @@ void WindowShutdown() {
 		g_window.reset();
 	}
 }
+
+#if defined(__APPLE__)
+bool WindowMetalSmoke(uint32_t width, uint32_t height, uint32_t frames) {
+	if (width == 0 || height == 0 || frames == 0) {
+		return false;
+	}
+	if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+		LOGF("WindowMetalSmoke: SDL_InitSubSystem failed: %s\n", SDL_GetError());
+		return false;
+	}
+
+	std::string error;
+	auto        metal = MetalBackend::Create(&error);
+	if (metal == nullptr) {
+		LOGF("WindowMetalSmoke: MetalBackend::Create failed: %s\n", error.c_str());
+		SDL_QuitSubSystem(SDL_INIT_VIDEO);
+		return false;
+	}
+
+	const auto& caps = metal->Capabilities();
+	LOGF("Metal device: %s (UMA=%d apple8=%d apple9=%d metal3=%d metal4=%d mesh=%d)\n",
+	     caps.name.c_str(), caps.has_unified_memory ? 1 : 0, caps.supports_apple8 ? 1 : 0,
+	     caps.supports_apple9 ? 1 : 0, caps.supports_metal3 ? 1 : 0, caps.supports_metal4 ? 1 : 0,
+	     caps.supports_mesh_shaders ? 1 : 0);
+
+	uint32_t window_flags = static_cast<uint32_t>(SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE);
+	if (std::getenv("KYTY_BORDERLESS") != nullptr) {
+		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
+	}
+	SDL_Window* win = SDL_CreateWindow("KytyPlus Metal", static_cast<int>(width),
+	                                   static_cast<int>(height), window_flags);
+	if (win == nullptr) {
+		LOGF("WindowMetalSmoke: SDL_CreateWindow failed: %s\n", SDL_GetError());
+		SDL_QuitSubSystem(SDL_INIT_VIDEO);
+		return false;
+	}
+
+	bool ok = metal->AttachWindow(win, width, height, &error);
+	if (!ok) {
+		LOGF("WindowMetalSmoke: AttachWindow failed: %s\n", error.c_str());
+	}
+	uint32_t sum = 0;
+	if (ok && !metal->DispatchComputeSmoke(64, &sum, &error)) {
+		LOGF("WindowMetalSmoke: DispatchComputeSmoke failed: %s\n", error.c_str());
+		ok = false;
+	}
+	if (ok && !metal->CompileMeshShaderSmokePipeline(&error)) {
+		LOGF("WindowMetalSmoke: CompileMeshShaderSmokePipeline failed: %s\n", error.c_str());
+		ok = false;
+	}
+
+	uint64_t pattern_tex = 0;
+	if (ok) {
+		MetalShaderTranslateOptions vs_opts {};
+		vs_opts.flip_vert_y = true;
+		const auto vs       = TranslateSpirvToMsl(GPU_BLIT_FS_TRIANGLE_SPV, vs_opts);
+		const auto fs       = TranslateSpirvToMsl(GPU_VIDEO_OUT_OVERLAY_SPV);
+		if (!vs.ok || !fs.ok || !metal->BuildTexturedPresentPipeline(vs, fs, &error)) {
+			LOGF("WindowMetalSmoke: BuildTexturedPresentPipeline failed: %s\n", error.c_str());
+			ok = false;
+		} else {
+			const uint32_t rgba_2x2[4] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu};
+			pattern_tex = metal->CreateTexture2D(2, 2, MetalPixelFormat::RGBA8Unorm, rgba_2x2, 8, &error);
+			if (pattern_tex == 0) {
+				LOGF("WindowMetalSmoke: CreateTexture2D failed: %s\n", error.c_str());
+				ok = false;
+			}
+		}
+	}
+
+	for (uint32_t i = 0; ok && i < frames; ++i) {
+		SDL_Event event {};
+		while (SDL_PollEvent(&event)) {
+			if (event.type == SDL_EVENT_QUIT) {
+				break;
+			}
+			if (event.type == SDL_EVENT_WINDOW_RESIZED) {
+				metal->Resize(static_cast<uint32_t>(event.window.data1),
+				              static_cast<uint32_t>(event.window.data2));
+			}
+		}
+		if (!metal->RenderTexturedPresentFrame(pattern_tex, 1u, MetalFilterMode::Linear, true,
+		                                       nullptr, nullptr, nullptr, &error)) {
+			LOGF("WindowMetalSmoke: RenderTexturedPresentFrame failed: %s\n", error.c_str());
+			ok = false;
+		}
+	}
+
+	if (pattern_tex != 0) {
+		metal->DestroyTexture(pattern_tex);
+	}
+	metal->DetachWindow();
+	metal.reset();
+	SDL_DestroyWindow(win);
+	SDL_QuitSubSystem(SDL_INIT_VIDEO);
+	return ok;
+}
+#endif
 
 static int WindowIconRead(void* user, char* data, int size) {
 	auto*    src        = static_cast<Common::File*>(user);

@@ -1108,12 +1108,46 @@ void WindowContext::CreateVulkan() {
 	presenter = std::make_unique<Presenter>(*this, present_queue_index);
 }
 
+#if defined(__APPLE__)
+void WindowContext::CreateMetal() {
+	std::string err;
+	metal_backend = MetalBackend::Create(&err);
+	if (metal_backend == nullptr) {
+		EXIT("Could not initialize Metal backend: %s\n", err.c_str());
+	}
+	if (!metal_backend->AttachWindow(window, graphic_ctx.screen_width,
+	                                 graphic_ctx.screen_height, &err)) {
+		EXIT("Could not attach Metal layer to window: %s\n", err.c_str());
+	}
+	const auto& caps = metal_backend->Capabilities();
+	LOGF("Metal device: %s (UMA=%d apple8=%d apple9=%d metal3=%d metal4=%d mesh=%d)\n",
+	     caps.name.c_str(), caps.has_unified_memory ? 1 : 0, caps.supports_apple8 ? 1 : 0,
+	     caps.supports_apple9 ? 1 : 0, caps.supports_metal3 ? 1 : 0,
+	     caps.supports_metal4 ? 1 : 0, caps.supports_mesh_shaders ? 1 : 0);
+
+	graphic_ctx.InitializeMetalContext(*metal_backend);
+	render_context = std::make_unique<RenderContext>(graphic_ctx);
+	LibKernel::Memory::InstallGpuResources(render_context.get());
+	presenter = std::make_unique<Presenter>(*this, 0);
+}
+#endif
+
 void WindowContext::RefreshSurfaceCapabilities() {
+#if defined(__APPLE__)
+	if (graphic_ctx.use_metal) {
+		return;
+	}
+#endif
 	EXIT_IF(graphic_ctx.physical_device == nullptr || surface == nullptr);
 	GetSurfaceCapabilities(graphic_ctx.physical_device, surface, surface_capabilities);
 }
 
 void WindowContext::RecreateSurface() {
+#if defined(__APPLE__)
+	if (graphic_ctx.use_metal) {
+		return;
+	}
+#endif
 	EXIT_IF(window == nullptr || graphic_ctx.instance == nullptr);
 	if (surface != nullptr) {
 		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);
@@ -1132,6 +1166,12 @@ WindowContext::~WindowContext() {
 	presenter.reset();
 	LibKernel::Memory::InstallGpuResources(nullptr);
 	render_context.reset();
+#if defined(__APPLE__)
+	if (metal_backend != nullptr) {
+		metal_backend->DetachWindow();
+		metal_backend.reset();
+	}
+#endif
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");

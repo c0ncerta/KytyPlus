@@ -10,6 +10,9 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalHandles.h"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -20,6 +23,11 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
     : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()), m_scheduler(scheduler) {}
 
 bool CommandBuffer::IsInvalid() const {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return m_metal_session == nullptr || !m_metal_session->IsActive();
+	}
+#endif
 	return m_buffer == nullptr;
 }
 
@@ -29,7 +37,21 @@ vk::CommandBuffer CommandBuffer::Handle() const {
 }
 
 void CommandBuffer::Begin() {
-	EXIT_IF(m_rendering || IsInvalid());
+	EXIT_IF(m_rendering);
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		EXIT_IF(!IsInvalid());
+		m_metal_session = std::make_unique<MetalCommandSession>();
+		std::string err;
+		const bool ok = m_metal_session->Begin(m_graphics.metal_queue, nullptr, 0, &err);
+		if (!ok) {
+			LOGF("Metal command buffer Begin failed: %s\n", err.c_str());
+		}
+		EXIT_NOT_IMPLEMENTED(!ok);
+		return;
+	}
+#endif
+	EXIT_IF(IsInvalid());
 	auto buffer = Handle();
 
 	vk::CommandBufferBeginInfo begin_info {};
@@ -42,6 +64,13 @@ void CommandBuffer::Begin() {
 
 void CommandBuffer::End() const {
 	EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		EXIT_IF(IsInvalid());
+		m_metal_session->EndActiveEncoder();
+		return;
+	}
+#endif
 	auto buffer = Handle();
 
 	auto result = buffer.end();
@@ -67,6 +96,47 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
 	        state.num_color_attachments > RENDER_COLOR_ATTACHMENTS_MAX);
 	EndRendering();
+
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		EXIT_IF(IsInvalid());
+		MetalRenderPassDesc rp {};
+		rp.width                = state.width;
+		rp.height               = state.height;
+		rp.layers               = state.num_layers;
+		rp.color_count          = state.num_color_attachments;
+		rp.default_sample_count = state.default_sample_count;
+		for (uint32_t i = 0; i < state.num_color_attachments; ++i) {
+			const auto& attachment = state.color_attachments[i];
+			auto*       tex_view   = ToMetalTextureView(attachment.image_view);
+			rp.colors[i].texture_view  = tex_view != nullptr ? tex_view->NativeHandle() : nullptr;
+			rp.colors[i].clear         = attachment.is_clear;
+			rp.colors[i].has_clear_u32 = true;
+			for (uint32_t c = 0; c < 4; ++c) {
+				rp.colors[i].clear_u32[c]  = attachment.clear_value[c];
+				rp.colors[i].clear_rgba[c] =
+				    static_cast<double>(std::bit_cast<float>(attachment.clear_value[c]));
+			}
+		}
+		const auto& depth_stencil = state.depth_stencil_attachment;
+		if (depth_stencil.image_view != nullptr &&
+		    (depth_stencil.has_depth || depth_stencil.has_stencil)) {
+			auto* tex_view                 = ToMetalTextureView(depth_stencil.image_view);
+			rp.depth_stencil.texture_view  = tex_view != nullptr ? tex_view->NativeHandle() : nullptr;
+			rp.depth_stencil.has_depth     = depth_stencil.has_depth;
+			rp.depth_stencil.clear_depth   = depth_stencil.depth_clear;
+			rp.depth_stencil.depth_clear   =
+			    static_cast<double>(std::bit_cast<float>(depth_stencil.clear_value[0]));
+			rp.depth_stencil.has_stencil   = depth_stencil.has_stencil;
+			rp.depth_stencil.clear_stencil = depth_stencil.stencil_clear;
+			rp.depth_stencil.stencil_clear = depth_stencil.clear_value[1];
+		}
+		m_metal_session->BeginRenderPass(rp);
+		m_render_state = state;
+		m_rendering    = true;
+		return;
+	}
+#endif
 
 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
 	for (uint32_t i = 0; i < state.num_color_attachments; i++) {
@@ -112,6 +182,16 @@ void CommandBuffer::EndRendering() const {
 	if (!m_rendering) {
 		return;
 	}
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		if (m_metal_session != nullptr) {
+			m_metal_session->EndRenderPass();
+		}
+		m_rendering    = false;
+		m_render_state = {};
+		return;
+	}
+#endif
 	Handle().endRendering();
 	m_rendering    = false;
 	m_render_state = {};

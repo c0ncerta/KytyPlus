@@ -414,10 +414,21 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	const auto base     = inst.src0.reg;
 	const auto m0       = ir.BitwiseAnd(ReadU32(ConditionOperand(Decoder::OperandKind::M0)),
 	                                    IR::U32(IR::Value(0xffu)));
-	auto       selected = ir.GetVectorReg(static_cast<IR::VectorReg>(base));
+	if (use_vector_bank && base >= vector_bank_base && base < current_vector_limit) {
+		const auto limit     = current_vector_limit - base;
+		const auto rel_base  = base - vector_bank_base;
+		const auto in_bounds = ir.ULessThan(m0, IR::U32(IR::Value(limit)));
+		const auto index     = ir.Select(in_bounds,
+		                                 ir.IAdd(IR::U32(IR::Value(rel_base)), m0),
+		                                 IR::U32(IR::Value(rel_base)));
+		const auto selected  = IR::U32(ir.Emit(IR::ValueOpcode::LoadVectorBankU32, {index}, uint32_t {1}));
+		WriteOperand(DestinationOperand(inst), selected);
+		return;
+	}
+	auto       selected = ReadVectorReg(base);
 	for (uint32_t index = base + 1u; index < current_vector_limit; index++) {
 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
-		selected = ir.Select(match, ir.GetVectorReg(static_cast<IR::VectorReg>(index)), selected);
+		selected = ir.Select(match, ReadVectorReg(index), selected);
 	}
 	WriteOperand(DestinationOperand(inst), selected);
 }
@@ -435,11 +446,19 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 	const auto value = ReadU32(inst.src0);
 	const auto m0    = ir.BitwiseAnd(ReadU32(ConditionOperand(Decoder::OperandKind::M0)),
 	                                 IR::U32(IR::Value(0xffu)));
+	if (use_vector_bank && base >= vector_bank_base && base < current_vector_limit) {
+		const auto limit     = current_vector_limit - base;
+		const auto in_bounds = ir.ULessThan(m0, IR::U32(IR::Value(limit)));
+		const auto write     = ir.LogicalAnd(ir.GetExec(), in_bounds);
+		const auto index     = ir.IAdd(IR::U32(IR::Value(base - vector_bank_base)), m0);
+		ir.Emit(IR::ValueOpcode::StoreVectorBankU32, {index, value, write}, uint32_t {1});
+		InvalidateVectorBankCache(base);
+		return;
+	}
 	for (uint32_t index = base; index < current_vector_limit; index++) {
-		const auto reg   = static_cast<IR::VectorReg>(index);
 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
 		const auto write = ir.LogicalAnd(ir.GetExec(), match);
-		ir.SetVectorReg(reg, ir.Select(write, value, ir.GetVectorReg(reg)));
+		WriteVectorReg(index, ir.Select(write, value, ReadVectorReg(index)));
 	}
 }
 
@@ -458,11 +477,10 @@ void Translator::V_READLANE_B32(const Decoder::Instruction& inst) {
 void Translator::V_WRITELANE_B32(const Decoder::Instruction& inst) {
 	EXIT_IF(inst.dst.kind != Decoder::OperandKind::Vgpr);
 	const auto lane_mask = IR::U32(IR::Value(program.wave_size == 32u ? 31u : 63u));
-	const auto reg       = static_cast<IR::VectorReg>(inst.dst.reg);
 	const auto lane      = ir.BitwiseAnd(ReadU32(inst.src1), lane_mask);
 	const auto result    = IR::U32(
-	    ir.Emit(IR::ValueOpcode::WriteLane, {ir.GetVectorReg(reg), ReadU32(inst.src0), lane}));
-	ir.SetVectorReg(reg, result);
+	    ir.Emit(IR::ValueOpcode::WriteLane, {ReadVectorReg(inst.dst.reg), ReadU32(inst.src0), lane}));
+	WriteVectorReg(inst.dst.reg, result);
 }
 
 void Translator::V_PERMLANE16_B32(const Decoder::Instruction& inst, bool x16) {

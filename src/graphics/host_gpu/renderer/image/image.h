@@ -26,6 +26,9 @@ using ImageId = Common::SlotId;
 struct CachedImageView {
 	ImageViewInfo info;
 	vk::ImageView view = nullptr;
+#if defined(__APPLE__)
+	std::unique_ptr<MetalTexture> metal_view;
+#endif
 };
 
 struct ImageUsage {

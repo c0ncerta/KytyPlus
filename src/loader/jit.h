@@ -2,6 +2,8 @@
 #define EMULATOR_INCLUDE_EMULATOR_LOADER_JIT_H_
 
 #include "common/abi.h"
+#include <cstdint>
+#include <cstring>
 
 namespace Loader::Jit {
 
@@ -65,29 +67,57 @@ struct JmpRax {
 	uint8_t code[16] = {0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xFF, 0xE0};
 };
 
-struct Call9 {
-	template <class Handler>
-	void SetFunc(Handler func) {
-		auto func_addr = reinterpret_cast<int64_t>(reinterpret_cast<void*>(func));
-		auto rip_addr  = reinterpret_cast<int64_t>(&code[6]);
-		auto offset64  = func_addr - rip_addr;
-		auto offset32  = static_cast<uint32_t>(static_cast<uint64_t>(offset64) & 0xffffffffu);
-
-		*reinterpret_cast<uint32_t*>(&code[2]) = offset32;
+inline bool WriteRel32(uint8_t* disp_ptr, const uint8_t* next_rip, uint64_t target) {
+	const auto diff = static_cast<int64_t>(target) - reinterpret_cast<int64_t>(next_rip);
+	if (diff < INT32_MIN || diff > INT32_MAX) {
+		return false;
 	}
+	const auto disp = static_cast<uint32_t>(static_cast<uint64_t>(diff) & 0xffffffffu);
+	std::memcpy(disp_ptr, &disp, sizeof(disp));
+	return true;
+}
 
-	void SetOutputReg(uint8_t reg) { code[8] = 0xc0u | (reg & 7u); }
+struct Jmp9 {
+	bool SetFunc(uint64_t func_addr) { return WriteRel32(&code[2], &code[6], func_addr); }
 
 	static uint64_t GetSize() { return 9; }
 
-	// rex.w; call func
-	// mov rax,rax
-	// REX.W is required because AMD processors honor a retained 0x66 operand-size
-	// prefix on a near call and would otherwise execute callw.
-	uint8_t code[9] = {0x48, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC0};
+	// rex.w; jmp stub
+	// nops
+	// REX.W is required because a retained 0x66 operand-size prefix on a near branch
+	// would otherwise execute 16-bit IP truncation instead of a full 32-bit offset.
+	uint8_t code[9] = {0x48, 0xE9, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90};
+};
+
+struct TlsSiteStub {
+	bool SetHandler(uint64_t func_addr) { return WriteRel32(&code[6], &code[10], func_addr); }
+
+	bool SetReturn(uint64_t return_addr) { return WriteRel32(&code[19], &code[23], return_addr); }
+
+	static uint64_t GetSize() { return 24; }
+	static uint64_t GetTestTrampolineOffset() { return 0x400; }
+
+	// lea rsp,[rsp-0x80]   -- skip caller's 128-byte SysV red zone before call writes [rsp-8]
+	// call handler
+	// lea rsp,[rsp+0x80]
+	// jmp return_addr
+	// nop
+	uint8_t code[24] = {0x48, 0x8D, 0x64, 0x24, 0x80, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D,
+	                    0xA4, 0x24, 0x80, 0x00, 0x00, 0x00, 0xE9, 0x00, 0x00, 0x00, 0x00, 0x90};
 };
 
 struct TlsRegStub {
+	// Nine-byte MOV r64, FS:[0]. REX.R extends the destination register.
+	static int DecodeLoadReg(const uint8_t* instruction) {
+		constexpr uint8_t absolute_zero[] = {0x25, 0, 0, 0, 0};
+		if (instruction[0] != 0x64 || (instruction[1] != 0x48 && instruction[1] != 0x4c) ||
+		    instruction[2] != 0x8b || (instruction[3] & 0xc7u) != 0x04 ||
+		    std::memcmp(instruction + 4, absolute_zero, sizeof(absolute_zero)) != 0) {
+			return -1;
+		}
+		return ((instruction[3] >> 3u) & 7u) + ((instruction[1] & 4u) ? 8 : 0);
+	}
+
 	template <class Handler>
 	void SetFunc(Handler func) {
 		auto func_addr = reinterpret_cast<int64_t>(reinterpret_cast<void*>(func));
@@ -98,7 +128,11 @@ struct TlsRegStub {
 		*reinterpret_cast<uint32_t*>(&code[9]) = offset32;
 	}
 
-	void SetOutputReg(uint8_t reg) { code[15] = 0xc0u | (reg & 7u); }
+	void SetOutputReg(uint8_t reg) {
+		// In MOV r/m64, RAX the destination extension is REX.B.
+		code[13] = reg >= 8 ? 0x49 : 0x48;
+		code[15] = 0xc0u | (reg & 7u);
+	}
 
 	static uint64_t GetOffset(uint8_t reg) {
 		return 0x100 + static_cast<uint64_t>(reg) * GetSize();

@@ -26,7 +26,10 @@
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
 struct InputBinding : IR::StageInput {
-	uint32_t variable_id = 0;
+	uint32_t variable_id         = 0;
+	uint32_t flat_variable_id    = 0;
+	uint32_t f16_lo_variable_id  = 0;
+	uint32_t f16_hi_variable_id  = 0;
 };
 
 struct OutputBinding : IR::StageOutput {
@@ -112,12 +115,22 @@ struct EmitterState {
 	uint32_t                                         lane_half               = 0;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
+	struct IndirectImageGroup {
+		uint32_t resource    = 0;
+		uint32_t total_count = 0;
+	};
+	struct IndirectImageResolver {
+		uint32_t                        function_id = 0;
+		std::vector<IndirectImageGroup> groups;
+	};
+	std::unordered_map<uint64_t, IndirectImageResolver> indirect_image_resolvers;
 	uint32_t                                         bda_pagetable_variable  = 0;
 	uint32_t                                         fault_buffer_variable   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
 	std::map<std::array<uint32_t, 3>, uint32_t>        indirect_buffer_load_functions;
+	std::map<std::array<uint32_t, 3>, uint32_t>        indirect_buffer_store_functions;
 	uint32_t                                         bvh_intersect_function  = 0;
 	uint32_t                                         gds_variable            = 0;
 	uint32_t                                         gds_length              = 0;
@@ -129,6 +142,7 @@ struct EmitterState {
 	uint32_t                                         lds_variable            = 0;
 	uint32_t                                         lds_u64_variable        = 0;
 	std::array<uint32_t, 2>                          scratch_variable {};
+	std::array<uint32_t, 2>                          vector_bank_variable {};
 	std::array<ImageDefinition, IR::ImageBindingCount> images {};
 	uint32_t                   sampler_variable                      = 0;
 	uint32_t                   sampler_type                          = 0;
@@ -147,6 +161,12 @@ struct EmitterState {
 	// Metal refuses to compile a subgroup builtin into a vertex, tessellation or geometry function,
 	// so those stages emit as a wave of one lane instead of failing the whole pipeline.
 	bool                       scalar_subgroups                      = false;
+	bool                       split_per_vertex_inputs               = false;
+	bool                       emulate_int64_atomics                 = false;
+	bool                       needs_lds_atomic64_locks              = false;
+	uint32_t                   lds_atomic64_locks_variable           = 0;
+	uint32_t                   lds_atomic64_done_variable            = 0;
+	uint32_t                   lds_atomic64_result_variable          = 0;
 	uint32_t                   per_vertex_variable                   = 0;
 	uint32_t                   point_size_variable                   = 0;
 	uint32_t                   clip_distance_variable                = 0;
@@ -269,6 +289,7 @@ struct ValueEmitContext {
 };
 
 enum class VertexInputScalarKind { Float, Sint, Uint };
+enum class MrtScalarKind : uint8_t { Float, Uint, Sint };
 
 constexpr uint32_t NoImageComponent = 0xffffffffu;
 
@@ -306,6 +327,8 @@ uint32_t VertexParameterComponentCount(const InputBinding& input);
 uint32_t VertexParameterScalarType(EmitterState& state, VertexInputScalarKind kind);
 
 
+[[nodiscard]] MrtScalarKind MrtOutputScalarKind(const EmitterState& state, uint32_t export_index);
+
 uint32_t OutputVariableForExport(const EmitterState& state, const IR::ExportInfo& exp);
 
 uint32_t ConstantU32(EmitterState& state, uint32_t value);
@@ -331,7 +354,7 @@ uint32_t ImageType(EmitterState& state, const IR::ImageResource& image);
 uint32_t ImageViewSizeType(EmitterState& state, ImageDimension dimension);
 
 uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t mip = 0,
-                                uint32_t array_index = 0);
+                                uint32_t array_index = 0, bool non_uniform = false);
 
 uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                              uint32_t array_index = 0);
@@ -539,6 +562,7 @@ void EmitProgram(EmitterState& state);
 void DefineGetBdaPointer(EmitterState& state);
 void DefineIndirectBufferFormats(ValueEmitContext& ctx);
 void DefineIndirectBufferLoads(ValueEmitContext& ctx);
+void DefineIndirectBufferStores(ValueEmitContext& ctx);
 void DefineBvhIntersect(EmitterState& state);
 uint32_t GetBdaPointer(EmitterState& state, uint32_t address);
 

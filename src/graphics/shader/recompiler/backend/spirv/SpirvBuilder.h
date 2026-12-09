@@ -142,6 +142,15 @@ private:
 	uint32_t    DeclareConstant(spv::Op opcode, std::vector<uint32_t> key);
 	static void AppendString(std::vector<uint32_t>& words, const char* text);
 
+public:
+	template <typename Fn>
+	void EmitHelperFunction(Fn&& emit) {
+		std::swap(m_functions, m_helper_functions);
+		emit();
+		std::swap(m_functions, m_helper_functions);
+	}
+
+private:
 	uint32_t                                  m_next_id = 1;
 	uint32_t                                  m_version = 0;
 	std::vector<uint32_t>                     m_capabilities;
@@ -153,6 +162,7 @@ private:
 	std::vector<uint32_t>                     m_debug;
 	std::vector<uint32_t>                     m_annotations;
 	std::vector<uint32_t>                     m_declarations;
+	std::vector<uint32_t>                     m_helper_functions;
 	std::vector<uint32_t>                     m_functions;
 	std::set<spv::Capability>                 m_required_capabilities;
 	std::set<std::string>                     m_required_extensions;

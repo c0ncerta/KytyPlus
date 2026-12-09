@@ -234,6 +234,9 @@ void DefineDescriptors(EmitterState& state) {
 	counts[static_cast<size_t>(Kind::BdaPagetable)] = info.uses_dma;
 	counts[static_cast<size_t>(Kind::FaultBuffer)] = info.uses_dma;
 	counts[static_cast<size_t>(Kind::FlattenedSrt)] = info.uses_flattened_srt;
+	for (uint32_t i = IR::FirstImageBinding; i < static_cast<uint32_t>(Kind::Samplers); ++i) {
+		counts[i] = IR::QuantizeImageDescriptorCount(counts[i]);
+	}
 	bindings.memory_offset_dword = static_cast<uint32_t>(info.user_data_registers.size());
 	if (info.uses_dispatch_threads) {
 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
@@ -272,14 +275,17 @@ void DefineDescriptors(EmitterState& state) {
 		};
 		switch (kind) {
 			case IR::DescriptorBindingKind::Buffers: {
-				const std::array used {info.buffer_u8, info.buffer_u16, true, info.buffer_int64_atomics};
+				const bool native_buffer_atomic64 =
+				    info.buffer_int64_atomics && !state.emulate_int64_atomics;
+				const std::array used {info.buffer_u8, info.buffer_u16, true,
+				                       native_buffer_atomic64};
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
 					if (!used[alias]) continue;
 					auto& buffer = state.storage_buffers[alias];
 					const auto type = StorageBufferType(state, buffer, 8u << alias);
 					buffer.variable = Define(ArrayType(type), names[alias]);
-					if (info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics) {
+					if (info.buffer_u8 || info.buffer_u16 || native_buffer_atomic64) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 					}
 					// RDNA2 stores publish to L2 even without GLC; every alias of the buffer
@@ -319,7 +325,7 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::SharedMemory:
 				state.lds_variable = Define(StorageBufferType(state, state.storage_buffers[2]), "lds_dwords");
 				state.builder.AddAnnotation(spv::OpDecorate, state.lds_variable, spv::DecorationCoherent);
-				if (state.program.info.shared_int64_atomics) {
+				if (state.program.info.shared_int64_atomics && !state.emulate_int64_atomics) {
 					state.lds_u64_variable =
 					    Define(StorageBufferType(state, state.storage_buffers[3], 64), "lds_qwords");
 					state.builder.AddAnnotation(spv::OpDecorate, state.lds_u64_variable, spv::DecorationCoherent);
@@ -488,6 +494,22 @@ void DefineInputs(EmitterState& state) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
+	if (state.emulate_int64_atomics && state.program.info.shared_int64_atomics) {
+		for (const auto* block: state.program.blocks) {
+			for (const auto& inst: *block) {
+				const auto op = inst.GetOpcode();
+				if (op == IR::ValueOpcode::SharedAtomicUMax64 ||
+				    op == IR::ValueOpcode::SharedAtomicCmpSwap64) {
+					state.needs_lds_atomic64_locks = true;
+					break;
+				}
+			}
+			if (state.needs_lds_atomic64_locks) break;
+		}
+		if (state.needs_lds_atomic64_locks) {
+			add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+		}
+	}
 	if (state.lane_count == 2) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 		if (std::ranges::any_of(state.inputs, [](const InputBinding& input) {
@@ -506,7 +528,11 @@ void DefineInputs(EmitterState& state) {
 			});
 			if (alias != state.inputs.end()) {
 				EXIT_IF(alias->per_vertex != input.per_vertex);
-				input.variable_id = alias->variable_id;
+				EXIT_IF(alias->f16_half_mask != input.f16_half_mask);
+				input.variable_id        = alias->variable_id;
+				input.flat_variable_id   = alias->flat_variable_id;
+				input.f16_lo_variable_id = alias->f16_lo_variable_id;
+				input.f16_hi_variable_id = alias->f16_hi_variable_id;
 				continue;
 			}
 		}
@@ -536,7 +562,7 @@ void DefineInputs(EmitterState& state) {
 					if (components > 1u) {
 						type = state.builder.Type(spv::OpTypeVector, type, components);
 					}
-				} else if (input.per_vertex) {
+				} else if (input.per_vertex && !state.split_per_vertex_inputs) {
 					type = state.builder.Type(spv::OpTypeArray, TypeF32Vector(state, 4),
 					                          ConstantU32(state, 3));
 				} else {
@@ -557,20 +583,57 @@ void DefineInputs(EmitterState& state) {
 		}
 		if (input.kind == IR::StageInputKind::Parameter) {
 			const auto flat = PixelParameterIsFlat(state, input.location);
-			if (input.per_vertex) {
+			const auto loc  = PixelParameterLocation(state, input.location);
+			const bool split_pv =
+			    state.program.stage == ShaderType::Pixel && input.per_vertex &&
+			    state.split_per_vertex_inputs;
+			if (input.per_vertex && !state.split_per_vertex_inputs) {
 				state.builder.AddAnnotation(spv::OpDecorate, input.variable_id,
 				                            spv::DecorationPerVertexKHR);
-			} else if (flat) {
+			} else if (flat && !split_pv) {
 				state.builder.AddAnnotation(spv::OpDecorate, input.variable_id,
 				                            spv::DecorationFlat);
 			}
 			if (state.program.stage == ShaderType::Pixel &&
-			    state.input_info.pixel->ps_no_perspective && !flat && !input.per_vertex) {
+			    state.input_info.pixel->ps_no_perspective &&
+			    (!flat || split_pv) && (!input.per_vertex || split_pv)) {
 				state.builder.AddAnnotation(spv::OpDecorate, input.variable_id,
 				                            spv::DecorationNoPerspective);
 			}
 			state.builder.AddAnnotation(spv::OpDecorate, input.variable_id, spv::DecorationLocation,
-			                            PixelParameterLocation(state, input.location));
+			                            loc);
+			if (split_pv) {
+				// MSL lacks PerVertexKHR; stage-pair lowering maps sentinel 64+loc onto a flat copy.
+				const std::string flat_name = input.debug_name + "_flat";
+				input.flat_variable_id      = DefineInterfaceVariable(
+				    state, TypeF32Vector(state, 4), spv::StorageClassInput, flat_name.c_str());
+				state.builder.AddAnnotation(spv::OpDecorate, input.flat_variable_id,
+				                            spv::DecorationFlat);
+				state.builder.AddAnnotation(spv::OpDecorate, input.flat_variable_id,
+				                            spv::DecorationLocation, 64u + loc);
+			}
+			if (state.program.stage == ShaderType::Pixel && state.split_per_vertex_inputs &&
+			    input.f16_half_mask != 0u) {
+				// Packed f16x2 interpolants must be unpacked before hardware interpolation on Metal.
+				const auto define_f16_var = [&](const char* suffix, uint32_t sentinel_loc) {
+					const std::string name = input.debug_name + suffix;
+					const auto        var_id = DefineInterfaceVariable(
+					    state, TypeF32Vector(state, 4), spv::StorageClassInput, name.c_str());
+					if (state.input_info.pixel->ps_no_perspective) {
+						state.builder.AddAnnotation(spv::OpDecorate, var_id,
+						                            spv::DecorationNoPerspective);
+					}
+					state.builder.AddAnnotation(spv::OpDecorate, var_id, spv::DecorationLocation,
+					                            sentinel_loc);
+					return var_id;
+				};
+				if ((input.f16_half_mask & 0x1u) != 0u) {
+					input.f16_lo_variable_id = define_f16_var("_f16lo", 96u + loc);
+				}
+				if ((input.f16_half_mask & 0x2u) != 0u) {
+					input.f16_hi_variable_id = define_f16_var("_f16hi", 128u + loc);
+				}
+			}
 		} else if (const auto builtin = BuiltInForInput(input.kind); builtin != UINT32_MAX) {
 			state.builder.AddAnnotation(spv::OpDecorate, input.variable_id, spv::DecorationBuiltIn,
 			                            builtin);
@@ -672,13 +735,15 @@ void DefineOutputs(EmitterState& state) {
 				break;
 			case IR::StageOutputKind::Parameter:
 			case IR::StageOutputKind::Mrt: {
-				const bool uint_output =
-				    binding.kind == IR::StageOutputKind::Mrt &&
-				    state.program.stage == ShaderType::Pixel &&
-				    binding.index < std::size(state.input_info.pixel->target_output_mode) &&
-				    (state.input_info.pixel->target_output_mode[binding.index] == 7u ||
-				     (state.input_info.pixel->target_packed_unorm_mask & (1u << binding.index)) != 0u);
-				const auto type = uint_output ? TypeU32Vector(state, 4) : TypeF32Vector(state, 4);
+				const auto scalar_kind = binding.kind == IR::StageOutputKind::Mrt
+				                             ? MrtOutputScalarKind(state, binding.index)
+				                             : MrtScalarKind::Float;
+				uint32_t type = TypeF32Vector(state, 4);
+				if (scalar_kind == MrtScalarKind::Uint) {
+					type = TypeU32Vector(state, 4);
+				} else if (scalar_kind == MrtScalarKind::Sint) {
+					type = TypeI32Vector(state, 4);
+				}
 				binding.variable_id = DefineInterfaceVariable(state, type, spv::StorageClassOutput,
 				                                              binding.debug_name.c_str());
 				const bool dual_source = binding.kind == IR::StageOutputKind::Mrt &&
@@ -707,12 +772,23 @@ void DefineModule(EmitterState& state) {
 	DefineOutputs(state);
 	DefineTessellationInterfaces(state);
 	DefineDescriptors(state);
+	if (state.needs_lds_atomic64_locks) {
+		state.lds_atomic64_locks_variable = state.builder.DefineGlobalVariable(
+		    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 16),
+		    spv::StorageClassWorkgroup);
+		state.builder.AddName(state.lds_atomic64_locks_variable, "lds_atomic64_locks");
+	}
 	if (state.program.info.function_lds) {
 		state.lds_variable = state.builder.AllocateId();
 	}
 	if (state.program.info.function_scratch) {
 		for (uint32_t half = 0; half < state.lane_count; half++) {
 			state.scratch_variable[half] = state.builder.AllocateId();
+		}
+	}
+	if (state.program.vector_bank_dwords != 0u) {
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			state.vector_bank_variable[half] = state.builder.AllocateId();
 		}
 	}
 	state.main_func = state.builder.AllocateId();
@@ -749,9 +825,11 @@ void DefineModule(EmitterState& state) {
 	}
 	if (state.program.info.buffer_int64_atomics || state.program.info.shared_int64_atomics) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
-		state.builder.RequireCapability(spv::CapabilityInt64Atomics);
+		if (!state.emulate_int64_atomics) {
+			state.builder.RequireCapability(spv::CapabilityInt64Atomics);
+		}
 	}
-	if (state.program.info.shared_int64_atomics &&
+	if (state.program.info.shared_int64_atomics && !state.emulate_int64_atomics &&
 	    state.lds_storage_class == spv::StorageClassWorkgroup) {
 		state.builder.RequireVersion(0x00010400u);
 		state.builder.RequireExtension("SPV_KHR_workgroup_memory_explicit_layout");
@@ -801,8 +879,9 @@ void DefineModule(EmitterState& state) {
 	}
 	const bool fragment_barycentric =
 	    state.program.stage == ShaderType::Pixel &&
-	    std::any_of(state.inputs.begin(), state.inputs.end(), [](const InputBinding& input) {
-		    return input.per_vertex || input.kind == IR::StageInputKind::BaryCoordSmooth ||
+	    std::any_of(state.inputs.begin(), state.inputs.end(), [&](const InputBinding& input) {
+		    return (input.per_vertex && !state.split_per_vertex_inputs) ||
+		           input.kind == IR::StageInputKind::BaryCoordSmooth ||
 		           input.kind == IR::StageInputKind::BaryCoordNoPerspective;
 	    });
 	if (fragment_barycentric) {
@@ -868,6 +947,11 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.function_scratch) {
 		for (uint32_t half = 0; half < state.lane_count; half++) {
 			state.builder.AddName(state.scratch_variable[half], "scratch_dwords");
+		}
+	}
+	if (state.program.vector_bank_dwords != 0u) {
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			state.builder.AddName(state.vector_bank_variable[half], "vector_bank");
 		}
 	}
 }

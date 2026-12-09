@@ -42,6 +42,9 @@
 #include <Zydis/Zydis.h>
 #include <xbyak/xbyak.h>
 #include <xbyak/xbyak_util.h>
+#elif defined(__APPLE__) && defined(__x86_64__)
+#include <sys/ucontext.h>
+#include <xbyak/xbyak.h>
 #endif
 
 #if defined(__linux__)
@@ -1453,6 +1456,16 @@ void TestReserveMapFixedAndNoOverwrite() {
 	const char* test = "ReserveMapFixedAndNoOverwrite";
 	void*       addr = nullptr;
 
+#if defined(__APPLE__) && defined(__x86_64__)
+	void* const requested = reinterpret_cast<void*>(0x1000000000ull);
+	void*       fixed_gap = requested;
+	const auto  result    = Libs::LibKernel::Memory::KernelReserveVirtualRange(
+	    &fixed_gap, 0x4ae00000, SceKernelMapFixed | SceKernelMapNoOverwrite | SceKernelMapNoCoalesce,
+	    0x10000);
+	Check(test, result == Libs::LibKernel::KERNEL_ERROR_ENOMEM, "macOS gap must return ENOMEM");
+	Check(test, fixed_gap == requested, "failed fixed reservation changed the guest address");
+#endif
+
 	CheckOk(test,
 	        Libs::LibKernel::Memory::KernelReserveVirtualRange(&addr, SceKernelPageSize * 3, 0,
 	                                                           SceKernelPageSize),
@@ -1532,6 +1545,86 @@ void TestFixedNoOverwriteRejectsReservedRange() {
 	      "MAP_FIXED|MAP_NO_OVERWRITE should reject an already reserved virtual "
 	      "range");
 
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+#if defined(__APPLE__) && defined(__x86_64__)
+void TestMacClzero() {
+	using namespace Libs::LibKernel::Memory;
+	const char* test = "MacClzero";
+	const uint64_t base = MapNamedFlexible(test, SceKernelPageSize, SceKernelProtCpuRw, "clzero");
+	auto* bytes = reinterpret_cast<uint8_t*>(base);
+	std::fill_n(bytes, 192, 0xa5);
+	const uint8_t code[] = {0x0f, 0x01, 0xfc};
+	std::memcpy(bytes + 256, code, sizeof(code));
+	ucontext_t context {};
+	struct __darwin_mcontext64 machine {};
+	context.uc_mcontext = &machine;
+	auto& regs = machine.__ss;
+	regs.__rip = base + 256;
+	regs.__rax = base + 127;
+	regs.__rflags = 0x243;
+	Check(test, Loader::X64InstructionEmulator::TryEmulate(&context, InGuestAddressWindow), "CLZERO was rejected");
+	Check(test, regs.__rip == base + 259 && regs.__rax == base + 127 && regs.__rflags == 0x243,
+	      "CLZERO changed guest registers");
+	for (unsigned i = 0; i < 192; ++i)
+		Check(test, bytes[i] == (i >= 64 && i < 128 ? 0 : 0xa5), "wrong cache line cleared");
+	regs.__rip = base + 256;
+	regs.__rax = base;
+	bytes[258] = 0xfa;
+	Check(test, Loader::X64InstructionEmulator::TryEmulate(&context, InGuestAddressWindow) && regs.__rip == base + 259,
+	      "MONITORX rejected a readable guest address");
+	bytes[258] = 0xfb;
+	regs.__rip = base + 256;
+	regs.__rcx = 2;
+	Check(test, Loader::X64InstructionEmulator::TryEmulate(&context, InGuestAddressWindow) && regs.__rip == base + 259 &&
+	            regs.__rcx == 2 && regs.__rax == base && regs.__rflags == 0x243, "timed MWAITX failed");
+	const uint8_t extrq[] = {0x66, 0x0f, 0x78, 0xc0, 0x18, 0};
+	std::memcpy(bytes + 320, extrq, sizeof(extrq));
+	regs.__rip = base + 320;
+	uint64_t xmm[2] = {UINT64_C(0x8877665544332211), UINT64_MAX};
+	std::memcpy(&machine.__fs.__fpu_xmm0, xmm, sizeof(xmm));
+	Check(test, Loader::X64InstructionEmulator::TryEmulate(&context, InGuestAddressWindow), "EXTRQ rejected");
+	std::memcpy(xmm, &machine.__fs.__fpu_xmm0, sizeof(xmm));
+	Check(test, regs.__rip == base + 326 && regs.__rflags == 0x243 && xmm[0] == 0x332211 && xmm[1] == 0,
+	      "EXTRQ did not extract the low 24 bits");
+	bytes[258] = 0xfc;
+	regs.__rip = base + 256;
+	CheckOk(test, KernelMprotect(bytes, SceKernelPageSize, SceKernelProtCpuRead), "protect cache line");
+	Check(test, !Loader::X64InstructionEmulator::TryEmulate(&context, InGuestAddressWindow) && regs.__rip == base + 256 && bytes[0] == 0xa5,
+	      "store succeeded on read-only memory");
+	CheckOk(test, KernelMunmap(base, SceKernelPageSize), "release test page");
+	std::printf("[host]    %-48s ok\n", test);
+}
+#endif
+
+void TestPrtBacking() {
+	using namespace Libs::LibKernel::Memory;
+	const char* test = "PrtBacking";
+	constexpr uint64_t base = kExtendedMemoryBase + 0x400000000ull;
+	constexpr auto page = SceKernelPageSize;
+	Check(test, MapAutomaticMemory(base, page, SceKernelMtypeC, SceKernelProtCpuRw, true) == ErrorAccess,
+	      "allocation accepted a hole");
+	CheckOk(test, MapPrtMemory(base, 2 * page), "reserve PRT range");
+	Check(test, Query(test, base).is_gpu_prt && !Query(test, base).is_committed,
+	      "reservation is not marked as unbacked PRT");
+	int64_t physical = -1;
+	CheckOk(test, AllocateDirectMemory(0, KernelGetDirectMemorySize(), page, page, 0, &physical, true),
+	        "donate a physical page");
+	Check(test, MapAutomaticMemory(base, 2 * page, SceKernelMtypeC, SceKernelProtCpuRw, true) ==
+	                AMM_ERROR_OUT_OF_PA_PAGES, "over-allocation accepted");
+	TestFailNextVirtualRangeReplacement();
+	CheckFailed(test, MapAutomaticMemory(base, page, SceKernelMtypeC, SceKernelProtCpuRw, true),
+	            "injected publish failure");
+	Check(test, Query(test, base).is_gpu_prt, "failed map lost PRT reservation");
+	CheckOk(test, MapAutomaticMemory(base, page, SceKernelMtypeC, SceKernelProtCpuRw, true),
+	        "back PRT page after rollback");
+	auto* word = reinterpret_cast<volatile uint32_t*>(base);
+	*word = 0x12345678;
+	Check(test, *word == 0x12345678 && Query(test, base).is_direct && Query(test, base + page).is_gpu_prt,
+	      "conversion did not preserve the neighboring reservation");
+	CheckOk(test, UnmapAmmMemory(base, 2 * page), "release PRT range");
+	CheckOk(test, KernelReleaseDirectMemory(physical, page), "release donated page");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -4047,16 +4140,16 @@ void TestPackedReciprocalSquareRoot() {
 #endif
 	std::array<uint8_t, 16> unknown {0x0f, 0x0b};
 	instruction_pointer = reinterpret_cast<uintptr_t>(unknown.data());
-	Check(test, !Loader::X64InstructionEmulator::TryEmulate(&context), "unrecognized UD2 was swallowed");
+	Check(test, !Loader::X64InstructionEmulator::TryEmulate(&context, InGuestAddressWindow), "unrecognized UD2 was swallowed");
 	std::array<uint8_t, 16> unmarked_rsqrt {0xc5, 0xf8, 0x52, 0xd1};
 	instruction_pointer = reinterpret_cast<uintptr_t>(unmarked_rsqrt.data());
-	Check(test, !Loader::X64InstructionEmulator::TryEmulate(&context) &&
+	Check(test, !Loader::X64InstructionEmulator::TryEmulate(&context, InGuestAddressWindow) &&
 	                instruction_pointer == reinterpret_cast<uintptr_t>(unmarked_rsqrt.data()),
 	      "unmarked native reciprocal root was incorrectly emulated");
 #if defined(__linux__)
 	const auto emulate = [&](std::array<uint8_t, 16> instruction, size_t length) {
 		context.uc_mcontext.gregs[REG_RIP] = reinterpret_cast<greg_t>(instruction.data());
-		Check(test, Loader::X64InstructionEmulator::TryEmulate(&context), "existing instruction emulation was rejected");
+		Check(test, Loader::X64InstructionEmulator::TryEmulate(&context, InGuestAddressWindow), "existing instruction emulation was rejected");
 		Check(test, context.uc_mcontext.gregs[REG_RIP] == reinterpret_cast<greg_t>(instruction.data() + length),
 		      "existing instruction emulation advanced RIP incorrectly");
 	};
@@ -4776,46 +4869,89 @@ void TestSmallFiberStacksAndMigration() {
 
 } // namespace
 
-#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS || (defined(__APPLE__) && defined(__x86_64__))
 KYTY_MS_ABI uint8_t* TlsStubTestAddress() {
 	return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0x123456789abcull));
 }
 
-void TestTlsStubsPreserveFlags() {
+static void InitTlsStubHandlers(uint64_t mapping) {
+	auto* safe_call = new (reinterpret_cast<void*>(mapping)) Loader::Jit::SafeCall;
+	safe_call->SetFunc(TlsStubTestAddress);
+	for (uint8_t r = 1; r < 16; ++r) {
+		if (r == 4) {
+			continue;
+		}
+		const auto stub_address = mapping + Loader::Jit::TlsRegStub::GetOffset(r);
+		auto*      stub         = new (reinterpret_cast<void*>(stub_address)) Loader::Jit::TlsRegStub;
+		stub->SetFunc(mapping);
+		stub->SetOutputReg(r);
+	}
+}
+
+static void MakeTlsLoadInstruction(uint8_t reg, uint8_t load[9]) {
+	load[0] = 0x64;
+	load[1] = reg < 8 ? 0x48 : 0x4c;
+	load[2] = 0x8b;
+	load[3] = static_cast<uint8_t>(0x04 | ((reg & 7) << 3));
+	load[4] = 0x25;
+	load[5] = 0;
+	load[6] = 0;
+	load[7] = 0;
+	load[8] = 0;
+}
+
+static void CheckTlsLoadRegister(uint8_t reg) {
 	const char*    test      = "TlsStubsPreserveFlags";
 	const uint64_t stub_size = Loader::Jit::SafeCall::GetSize();
 	constexpr uint64_t CODE_SIZE = 0x1000;
-	constexpr uint8_t  REG       = 1;
-	const auto         mapping   = Libs::LibKernel::Memory::AllocateProgramMemory(
+	// Match the exact load encoding before running the translated instruction.
+	uint8_t load[9] {};
+	MakeTlsLoadInstruction(reg, load);
+	const int decoded = Loader::Jit::TlsRegStub::DecodeLoadReg(load);
+	Check(test, decoded == reg, "FS:[0] load decoded to the wrong register");
+	load[5] = 8;
+	Check(test, Loader::Jit::TlsRegStub::DecodeLoadReg(load) < 0, "accepted a nonzero TLS offset");
+	load[5] = 0;
+	const auto mapping = Libs::LibKernel::Memory::AllocateProgramMemory(
 	    0x0000000906000000ull, stub_size + CODE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
 	    "tls_stub_test");
 	Check(test, mapping != 0, "failed to allocate TLS stub test code");
-	auto* safe_call = new (reinterpret_cast<void*>(mapping)) Loader::Jit::SafeCall;
-	safe_call->SetFunc(TlsStubTestAddress);
-	const auto stub_address = mapping + Loader::Jit::TlsRegStub::GetOffset(REG);
-	auto*      stub         = new (reinterpret_cast<void*>(stub_address)) Loader::Jit::TlsRegStub;
-	stub->SetFunc(mapping);
-	stub->SetOutputReg(REG);
+	InitTlsStubHandlers(mapping);
 
 	using Fixture  = uint64_t(KYTY_SYSV_ABI*)(uint64_t*);
 	bool preserved = true;
 	for (const auto [input, status]: {std::pair {uint8_t {0x7f}, uint64_t {0x890}},
 	                                  std::pair {uint8_t {0xff}, uint64_t {0x055}}}) {
 		Xbyak::CodeGenerator code(CODE_SIZE, reinterpret_cast<void*>(mapping + stub_size));
+		const Xbyak::Reg64 destination(reg);
+		code.push(destination);
 		code.push(code.rbx);
 		code.mov(code.rbx, code.rdi);
 		code.mov(code.rax, 0x5555555555555555ull);
 		code.mov(code.al, input);
 		code.add(code.al, 1);
-		code.mov(code.r11, stub_address);
-		code.call(code.r11);
-		code.mov(code.qword[code.rbx], code.rcx);
+		// This immediate ends in a byte which can also be an x86 prefix.
+		code.mov(code.esi, 0x66000001);
+		const auto preceding_end = code.getSize();
+		if (input == 0x7f) {
+			code.db(0x66); // a genuine operand-size prefix before REX.W
+		}
+		const auto load_offset = code.getSize();
+		code.db(load, sizeof(load));
+		code.mov(code.qword[code.rbx], destination);
 		code.mov(code.qword[code.rbx + 8], code.rax);
 		code.pushf();
 		code.pop(code.rax);
 		code.pop(code.rbx);
+		code.pop(destination);
 		code.ret();
 		Check(test, Xbyak::GetError() == 0, "failed to generate TLS stub fixture");
+		const auto fixture_address = mapping + stub_size;
+		Loader::TestPatchGuestTls(mapping, fixture_address, code.getSize());
+		Check(test, code.getCode()[preceding_end - 1] == 0x66,
+		      "TLS translation altered the preceding instruction");
+		Check(test, std::memcmp(code.getCode() + load_offset, load, sizeof(load)) != 0,
+		      "loader did not translate the guest FS:[0] instruction");
 		Check(test, Common::VirtualMemory::FlushInstructionCache(mapping, stub_size + CODE_SIZE),
 		      "failed to flush TLS stub test code");
 		std::array<uint64_t, 2> registers {};
@@ -4827,10 +4963,114 @@ void TestTlsStubsPreserveFlags() {
 	Libs::LibKernel::Memory::FreeGuestMemory(mapping, stub_size + CODE_SIZE);
 	Check(test, preserved, "TLS stubs changed the caller's flags or registers");
 }
+
+static void CheckTlsLoadRedZonePreserved(uint8_t reg) {
+	const char*        test      = "TlsStubsPreserveRedZone";
+	const uint64_t     stub_size = Loader::Jit::SafeCall::GetSize();
+	constexpr uint64_t CODE_SIZE = 0x1000;
+	uint8_t            load[9] {};
+	MakeTlsLoadInstruction(reg, load);
+
+	const auto mapping = Libs::LibKernel::Memory::AllocateProgramMemory(
+	    0x0000000906000000ull, stub_size + CODE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
+	    "tls_redzone_test");
+	Check(test, mapping != 0, "failed to allocate TLS red-zone test code");
+	InitTlsStubHandlers(mapping);
+
+	using Fixture  = uint64_t(KYTY_SYSV_ABI*)(uint64_t*);
+	bool preserved = true;
+	for (const auto [input, status]: {std::pair {uint8_t {0x7f}, uint64_t {0x890}},
+	                                  std::pair {uint8_t {0xff}, uint64_t {0x055}}}) {
+		Xbyak::CodeGenerator code(CODE_SIZE, reinterpret_cast<void*>(mapping + stub_size));
+		const Xbyak::Reg64 destination(reg);
+		const Xbyak::Reg64 scratch(reg == 11 ? 10 : 11);
+		code.push(code.rbx);
+		code.push(code.rbp);
+		code.push(code.r12);
+		code.push(code.r13);
+		code.push(code.r14);
+		code.push(code.r15);
+		code.push(code.rdi); // [rsp] holds out_ptr; [rsp - 128 .. rsp - 1] is live leaf red zone.
+
+		for (int slot = 1; slot <= 16; ++slot) {
+			const uint64_t sentinel = 0x1020304050607080ull +
+			                          static_cast<uint64_t>(slot) * 0x0101010101010101ull;
+			code.mov(code.rax, sentinel);
+			code.mov(code.qword[code.rsp - slot * 8], code.rax);
+		}
+
+		code.mov(code.rax, 0x5555555555555555ull);
+		code.mov(code.al, input);
+		code.add(code.al, 1);
+		if (input == 0x7f) {
+			code.db(0x66);
+		}
+		code.db(load, sizeof(load));
+
+		code.mov(scratch, code.qword[code.rsp]);
+		code.mov(code.qword[scratch], destination);
+		code.mov(code.qword[scratch + 8], code.rax);
+		for (int slot = 1; slot <= 16; ++slot) {
+			code.mov(code.rax, code.qword[code.rsp - slot * 8]);
+			code.mov(code.qword[scratch + (1 + slot) * 8], code.rax);
+		}
+		code.pushf();
+		code.pop(code.rax);
+		code.add(code.rsp, 8);
+		code.pop(code.r15);
+		code.pop(code.r14);
+		code.pop(code.r13);
+		code.pop(code.r12);
+		code.pop(code.rbp);
+		code.pop(code.rbx);
+		code.ret();
+		Check(test, Xbyak::GetError() == 0, "failed to generate TLS red-zone fixture");
+
+		const auto fixture_address = mapping + stub_size;
+		Loader::TestPatchGuestTls(mapping, fixture_address, code.getSize());
+		Check(test, Common::VirtualMemory::FlushInstructionCache(mapping, stub_size + CODE_SIZE),
+		      "failed to flush TLS red-zone test code");
+
+		std::array<uint64_t, 18> out {};
+		const auto flags = reinterpret_cast<Fixture>(fixture_address)(out.data());
+		const auto expected_rax =
+		    reg == 0 ? 0x123456789abcull
+		             : ((0x5555555555555555ull & ~0xffull) | static_cast<uint8_t>(input + 1u));
+		preserved &= (flags & 0x8d5u) == status && out[0] == 0x123456789abcull &&
+		             out[1] == expected_rax;
+		for (int slot = 1; slot <= 16; ++slot) {
+			const uint64_t expected = 0x1020304050607080ull +
+			                          static_cast<uint64_t>(slot) * 0x0101010101010101ull;
+			preserved &= (out[1 + slot] == expected);
+		}
+	}
+	Libs::LibKernel::Memory::FreeGuestMemory(mapping, stub_size + CODE_SIZE);
+	Check(test, preserved, "TLS stubs overwrote the guest 128-byte red zone");
+}
+
+void TestTlsStubsPreserveFlags() {
+	CheckTlsLoadRegister(1);
+	for (uint8_t reg = 8; reg < 16; ++reg) {
+		CheckTlsLoadRegister(reg);
+	}
+	for (uint8_t reg = 0; reg < 16; ++reg) {
+		if (reg == 4) {
+			continue;
+		}
+		CheckTlsLoadRedZonePreserved(reg);
+	}
+	std::printf("[host]    TLS loads: RAX/RCX/R8-R15, flags and 128B red zone    ok\n");
+}
 #endif
 
 int main(int argc, char** argv) {
 	InitSubsystems();
+#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS || (defined(__APPLE__) && defined(__x86_64__))
+	if (argc == 2 && std::strcmp(argv[1], "--tls-registers-only") == 0) {
+		RunTest(TestTlsStubsPreserveFlags);
+		return g_failed_tests == 0 ? 0 : 1;
+	}
+#endif
 	if (argc == 2 && std::strcmp(argv[1], "--virtual-ranges-only") == 0) {
 		RunTest(TestFlexibleNoCoalescePreservesBoundaries);
 		RunTest(TestFlexibleRangeEditsCoalesce);
@@ -4839,6 +5079,10 @@ int main(int argc, char** argv) {
 		RunTest(TestReserveMapFixedAndNoOverwrite);
 		RunTest(TestFixedNoOverwriteRejectsReservedRange);
 		RunTest(TestFixedArenaChurnKeepsRangesExact);
+		RunTest(TestPrtBacking);
+#if defined(__APPLE__) && defined(__x86_64__)
+		RunTest(TestMacClzero);
+#endif
 		RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
 		RunTest(TestDirectPartialProtectUnmapPreservesNeighbors);
 #if defined(__linux__)
@@ -4856,6 +5100,10 @@ int main(int argc, char** argv) {
 		RunTest(TestSparseBackingReadPreservesResidency);
 		RunTest(TestCopySparseMemoryMappings);
 		RunTest(TestSparseReadDuringDirectCommit);
+		RunTest(TestPrtBacking);
+#if defined(__APPLE__) && defined(__x86_64__)
+		RunTest(TestMacClzero);
+#endif
 		RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
 		RunTest(TestFlexibleMemoryUsesSharedBacking);
 		RunTest(TestFlexibleMemoryReuseIsZeroFilled);
@@ -4932,6 +5180,10 @@ int main(int argc, char** argv) {
 	RunTest(TestFixedNoOverwriteRejectsReservedRange);
 	RunTest(TestReleasedReserveCanBeReused);
 	RunTest(TestMunmapAcrossAdjacentFlexibleMappings);
+	RunTest(TestPrtBacking);
+#if defined(__APPLE__) && defined(__x86_64__)
+	RunTest(TestMacClzero);
+#endif
 	RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
 	RunTest(TestDirectPartialProtectUnmapPreservesNeighbors);
 	RunTest(TestFixedArenaChurnKeepsRangesExact);
@@ -4973,7 +5225,7 @@ int main(int argc, char** argv) {
 	RunTest(TestMemoryPoolCommitDecommitQueryFlags);
 	RunTest(TestProgramMemoryAllocationAndProtection);
 	RunTest(TestModuleRelocationUsesWritableHostMapping);
-#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS || (defined(__APPLE__) && defined(__x86_64__))
 	RunTest(TestTlsStubsPreserveFlags);
 #endif
 

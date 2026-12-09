@@ -3,14 +3,19 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalShaderAbi.h"
+#endif
 
 #include <compare>
+#include <memory>
 #include <vector>
 
 namespace Libs::Graphics {
 
 class CommandScheduler;
 class Image;
+class MetalRenderPipeline;
 struct GraphicContext;
 
 class BlitHelper final {
@@ -38,6 +43,13 @@ private:
 	};
 
 	[[nodiscard]] vk::Pipeline GetPipeline(PipelineKey key);
+#if defined(__APPLE__)
+	struct MetalPipeline {
+		PipelineKey                          key;
+		std::unique_ptr<MetalRenderPipeline> handle;
+	};
+	[[nodiscard]] const MetalRenderPipeline& GetMetalPipeline(PipelineKey key);
+#endif
 
 	GraphicContext&         m_graphics;
 	CommandScheduler&       m_scheduler;
@@ -46,6 +58,11 @@ private:
 	vk::ShaderModule        m_vertex_shader     = nullptr;
 	vk::ShaderModule        m_fragment_shader   = nullptr;
 	std::vector<Pipeline>   m_pipelines;
+#if defined(__APPLE__)
+	MetalAbiTranslatedShader   m_metal_vs;
+	MetalAbiTranslatedShader   m_metal_fs;
+	std::vector<MetalPipeline> m_metal_pipelines;
+#endif
 };
 
 } // namespace Libs::Graphics

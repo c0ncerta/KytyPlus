@@ -6,6 +6,9 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalContext.h"
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -40,6 +43,9 @@ struct WindowContext {
 	[[nodiscard]] static vk::PhysicalDeviceVulkan13Features RequiredVulkan13Features() noexcept;
 	[[nodiscard]] static uint32_t InitialWindowFlags(bool fullscreen) noexcept;
 	void                                                    CreateVulkan();
+#if defined(__APPLE__)
+	void                                                    CreateMetal();
+#endif
 	void                                                    RecreateSurface();
 	void                                                    RefreshSurfaceCapabilities();
 	void                                                    UpdateIcon();
@@ -56,6 +62,9 @@ struct WindowContext {
 	SurfaceCapabilities            surface_capabilities;
 	std::unique_ptr<RenderContext> render_context;
 	std::unique_ptr<Presenter>     presenter;
+#if defined(__APPLE__)
+	std::unique_ptr<MetalBackend>  metal_backend;
+#endif
 	WindowLoopState                loop;
 
 	Common::Mutex mutex;

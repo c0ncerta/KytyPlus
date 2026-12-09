@@ -25,6 +25,7 @@ Builder::Builder(uint32_t version): m_version(version) {
 	m_debug.reserve(InitialSpirvSectionReserve);
 	m_annotations.reserve(InitialSpirvSectionReserve);
 	m_declarations.reserve(InitialSpirvSectionReserve);
+	m_helper_functions.reserve(InitialSpirvSectionReserve);
 	m_functions.reserve(InitialSpirvFunctionSectionReserve);
 }
 
@@ -208,7 +209,7 @@ std::vector<uint32_t> Builder::Build() const {
 	module.reserve(5u + m_capabilities.size() + m_extensions.size() + m_ext_inst_imports.size() +
 	               m_memory_model.size() + m_entry_points.size() + m_execution_modes.size() +
 	               m_debug.size() + m_annotations.size() + m_declarations.size() +
-	               m_functions.size());
+	               m_helper_functions.size() + m_functions.size());
 
 	module.push_back(spv::MagicNumber);
 	module.push_back(m_version);
@@ -225,6 +226,7 @@ std::vector<uint32_t> Builder::Build() const {
 	module.insert(module.end(), m_debug.begin(), m_debug.end());
 	module.insert(module.end(), m_annotations.begin(), m_annotations.end());
 	module.insert(module.end(), m_declarations.begin(), m_declarations.end());
+	module.insert(module.end(), m_helper_functions.begin(), m_helper_functions.end());
 	module.insert(module.end(), m_functions.begin(), m_functions.end());
 
 	return module;

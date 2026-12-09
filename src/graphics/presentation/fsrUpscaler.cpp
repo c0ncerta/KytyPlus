@@ -54,6 +54,11 @@ FsrUpscaler::~FsrUpscaler() {
 
 bool FsrUpscaler::Create(GraphicContext& gfx) {
 	m_gfx = &gfx;
+#if defined(__APPLE__)
+	if (gfx.use_metal) {
+		return false;
+	}
+#endif
 	if (!gfx.device) return false;
 	const auto intermediate = gfx.GetFormatProperties(vk::Format::eR16G16B16A16Sfloat).optimalTilingFeatures;
 	const auto result_format = gfx.GetFormatProperties(vk::Format::eR8G8B8A8Unorm).optimalTilingFeatures;

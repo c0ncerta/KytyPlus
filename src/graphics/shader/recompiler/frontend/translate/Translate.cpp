@@ -129,6 +129,40 @@ std::array<IR::U32, 2> Translator::BallotMask(IR::U1 value) {
 	        program.wave_size == 64u ? ir.CompositeExtract(mask, 1) : IR::U32(IR::Value(0u))};
 }
 
+IR::U32 Translator::ReadVectorReg(uint32_t reg) {
+	if (!use_vector_bank || reg < vector_bank_ssa_limit) {
+		return ir.GetVectorReg(static_cast<IR::VectorReg>(reg));
+	}
+	if (!block_vector_cache[reg].IsEmpty()) {
+		return IR::U32(block_vector_cache[reg]);
+	}
+	const auto value =
+	    IR::U32(ir.Emit(IR::ValueOpcode::LoadVectorBankU32, {IR::Value(reg - vector_bank_base)}));
+	block_vector_cache[reg] = value;
+	return value;
+}
+
+void Translator::WriteVectorReg(uint32_t reg, IR::U32 value) {
+	if (!use_vector_bank || reg < vector_bank_ssa_limit) {
+		ir.SetVectorReg(static_cast<IR::VectorReg>(reg), value);
+		if (use_vector_bank && reg >= vector_bank_base && reg < current_vector_limit) {
+			ir.Emit(IR::ValueOpcode::StoreVectorBankU32,
+			        {IR::Value(reg - vector_bank_base), value, IR::Value(true)});
+		}
+		return;
+	}
+	ir.Emit(IR::ValueOpcode::StoreVectorBankU32,
+	        {IR::Value(reg - vector_bank_base), value, IR::Value(true)});
+	block_vector_cache[reg] = value;
+}
+
+void Translator::InvalidateVectorBankCache(uint32_t from_reg) {
+	for (uint32_t reg = std::max(from_reg, vector_bank_ssa_limit); reg < current_vector_limit;
+	     ++reg) {
+		block_vector_cache[reg] = {};
+	}
+}
+
 IR::U32 Translator::ReadRawU32(const Decoder::Operand& operand) {
 	switch (operand.kind) {
 		case Decoder::OperandKind::LiteralConstant:
@@ -141,7 +175,7 @@ IR::U32 Translator::ReadRawU32(const Decoder::Operand& operand) {
 		case Decoder::OperandKind::Sgpr:
 			return ir.GetScalarReg(static_cast<IR::ScalarReg>(operand.reg));
 		case Decoder::OperandKind::Vgpr:
-			return ir.GetVectorReg(static_cast<IR::VectorReg>(operand.reg));
+			return ReadVectorReg(operand.reg);
 		case Decoder::OperandKind::VccLo: return ir.GetVccLo();
 		case Decoder::OperandKind::VccHi: return ir.GetVccHi();
 		case Decoder::OperandKind::M0: return ir.GetM0();
@@ -321,15 +355,14 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 			break;
 		}
 		case Decoder::OperandKind::Vgpr: {
-			const auto reg = static_cast<IR::VectorReg>(operand.reg);
-			const auto old = ir.GetVectorReg(reg);
+			const auto old = ReadVectorReg(operand.reg);
 			if (operand.dpp) {
 				value = IR::U32(ir.Emit(IR::ValueOpcode::DppUpdateU32, {value, old, ir.GetExec()},
 				                        DppFlags(operand)));
 			} else {
 				value = ir.Select(ir.GetExec(), value, old);
 			}
-			ir.SetVectorReg(reg, value);
+			WriteVectorReg(operand.reg, value);
 			break;
 		}
 		case Decoder::OperandKind::VccLo:
@@ -1055,6 +1088,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	}
 
 	uint32_t vector_limit = 1u;
+	uint32_t movrel_count = 0u;
+	uint32_t min_movrel_base = IR::NumVectorRegs;
+	uint32_t min_movreld_base = IR::NumVectorRegs;
 	for (const auto& cfg_block: cfg.blocks) {
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			if (index >= decoded.instructions.size()) {
@@ -1066,7 +1102,28 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				continue;
 			}
 			IncludeInstructionVectorRegisters(instruction, vector_limit);
+			if (instruction.opcode == Decoder::Opcode::V_MOVRELS_B32) {
+				++movrel_count;
+				if (instruction.src0.kind == Decoder::OperandKind::Vgpr) {
+					min_movrel_base = std::min(min_movrel_base, instruction.src0.reg);
+				}
+			} else if (instruction.opcode == Decoder::Opcode::V_MOVRELD_B32) {
+				++movrel_count;
+				if (instruction.dst.kind == Decoder::OperandKind::Vgpr) {
+					min_movrel_base  = std::min(min_movrel_base, instruction.dst.reg);
+					min_movreld_base = std::min(min_movreld_base, instruction.dst.reg);
+				}
+			}
 		}
+	}
+	const bool use_vector_bank =
+	    movrel_count != 0u && vector_limit > min_movrel_base &&
+	    (vector_limit - min_movrel_base > 16u || movrel_count > 4u);
+	const uint32_t vector_bank_base = use_vector_bank ? min_movrel_base : 0u;
+	const uint32_t vector_bank_ssa_limit =
+	    use_vector_bank ? min_movreld_base : IR::NumVectorRegs;
+	if (use_vector_bank) {
+		result.vector_bank_dwords = vector_limit - vector_bank_base;
 	}
 
 	result.block_storage.reserve(cfg.blocks.size() + 1u);
@@ -1407,12 +1464,28 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                      builtin(IR::StageInputKind::InstanceIndex));
 		}
 	}
+	if (use_vector_bank) {
+		std::vector<std::pair<uint32_t, IR::Value>> init_stores;
+		for (const auto& inst: entry.Instructions()) {
+			if (inst.GetOpcode() != IR::ValueOpcode::SetVectorRegister) continue;
+			const auto reg = IR::RegIndex(inst.Arg(0).VectorRegister());
+			if (reg >= vector_bank_base && reg < vector_limit) {
+				init_stores.emplace_back(reg - vector_bank_base, inst.Arg(1));
+			}
+		}
+		IR::IREmitter init_ir(&entry);
+		for (const auto& [slot, val]: init_stores) {
+			init_ir.Emit(IR::ValueOpcode::StoreVectorBankU32,
+			             {IR::Value(slot), val, IR::Value(true)});
+		}
+	}
 	const bool flush_f32_inputs = options.stage == ShaderType::Compute &&
 	                              (options.input_info.compute->float_mode & 0x10u) == 0;
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = blocks_by_id.at(cfg_block.id);
 		Translator translator(result, block, vector_limit, flush_f32_inputs,
-		    options.stage == ShaderType::Compute && !options.input_info.compute->async_compute);
+		    options.stage == ShaderType::Compute && !options.input_info.compute->async_compute,
+		    use_vector_bank, vector_bank_base, vector_bank_ssa_limit);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {

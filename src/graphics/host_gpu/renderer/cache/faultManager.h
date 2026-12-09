@@ -3,9 +3,13 @@
 
 #include "common/abi.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <array>
 #include <cstdint>
+#include <memory>
 
 namespace Libs::Graphics {
 
@@ -33,6 +37,13 @@ private:
 	vk::DescriptorSetLayout                    m_fault_process_desc_layout = nullptr;
 	vk::Pipeline                               m_fault_process_pipeline = nullptr;
 	vk::PipelineLayout                         m_fault_process_pipeline_layout = nullptr;
+#if defined(__APPLE__)
+	std::unique_ptr<MetalComputePipeline>                m_metal_pipeline;
+	std::array<std::unique_ptr<MetalBuffer>, MaxPendingFaults> m_metal_arg_buffers;
+	uint32_t                                             m_metal_arg_slot      = 0;
+	uint32_t                                             m_metal_fault_id      = 0;
+	uint32_t                                             m_metal_download_id   = 0;
+#endif
 };
 
 } // namespace Libs::Graphics

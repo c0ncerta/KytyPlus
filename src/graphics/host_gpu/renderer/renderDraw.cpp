@@ -28,6 +28,10 @@
 #include "graphics/shader/shader.h"
 #include "kernel/eventQueue.h"
 #include "kernel/memory.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalHandles.h"
+#include "graphics/metal/metalRuntime.h"
+#endif
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
@@ -575,6 +579,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		const auto& limits = buffer.GetGraphics().GetPhysicalDeviceProperties().limits;
 		state.width        = limits.maxFramebufferWidth;
 		state.height       = limits.maxFramebufferHeight;
+		state.default_sample_count =
+		    std::max(1u, render_sample_count(buffer.GetRegisters().GetAaConfig().msaa_num_samples));
 	}
 	if (state.num_layers == std::numeric_limits<uint32_t>::max()) {
 		state.num_layers = 1;
@@ -1072,6 +1078,40 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	const auto rect = calc_final_scissor(hw.GetScreenViewport(), hw.GetScanModeControl(),
 	                                    {rendering.width, rendering.height}, 0);
 	if (rect.right > rect.left && rect.bottom > rect.top) {
+		m_context.GetCommandScheduler().EndRendering();
+#if defined(__APPLE__)
+		if (m_context.GetGraphics().use_metal) {
+			auto* session = buffer.MetalSession();
+			EXIT_IF(session == nullptr || source.backing.metal_texture == nullptr ||
+			        destination.backing.metal_texture == nullptr);
+			source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
+			               {}, nullptr);
+			destination.Transit(vk::ImageLayout::eTransferDstOptimal,
+			                    vk::AccessFlagBits2::eTransferWrite, {}, nullptr);
+			const uint32_t copy_w      = static_cast<uint32_t>(rect.right - rect.left);
+			const uint32_t copy_h      = static_cast<uint32_t>(rect.bottom - rect.top);
+			const uint64_t row_bytes   = uint64_t {copy_w} * 4u;
+			const uint64_t total_bytes = row_bytes * copy_h;
+			auto& staging = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::DeviceLocal);
+			const auto [mapped, offset] = staging.Map(total_bytes, 16, false);
+			static_cast<void>(mapped);
+			auto* mtl_buf = ToMetalBuffer(staging.Handle());
+			EXIT_IF(mtl_buf == nullptr);
+			const uint32_t src_blit_op =
+			    source.backing.format == vk::Format::eD32SfloatS8Uint ? 1u : 0u;
+			session->CopyTextureToBufferRegion(
+			    source.backing.metal_texture->NativeHandle(), depth.desc.view_info.base_level,
+			    depth.desc.view_info.base_layer, static_cast<uint32_t>(rect.left),
+			    static_cast<uint32_t>(rect.top), 0, copy_w, copy_h, 1, mtl_buf->NativeHandle(),
+			    offset, row_bytes, total_bytes, src_blit_op);
+			session->CopyBufferToTextureRegion(
+			    mtl_buf->NativeHandle(), offset, row_bytes, total_bytes,
+			    destination.backing.metal_texture->NativeHandle(), color.desc.view_info.base_level,
+			    color.desc.view_info.base_layer, static_cast<uint32_t>(rect.left),
+			    static_cast<uint32_t>(rect.top), 0, copy_w, copy_h, 1, 0u);
+			return true;
+		}
+#endif
 		const vk::ImageCopy region {
 		    {vk::ImageAspectFlagBits::eDepth, depth.desc.view_info.base_level,
 		     depth.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
@@ -1079,7 +1119,6 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 		     color.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
 		    {static_cast<uint32_t>(rect.right - rect.left),
 		     static_cast<uint32_t>(rect.bottom - rect.top), 1}};
-		m_context.GetCommandScheduler().EndRendering();
 		const auto command = buffer.Handle();
 		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 		               {}, command);
@@ -1179,14 +1218,19 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// memory.
 	auto vk_buffer = buffer.Handle();
 	SetDrawDebugPhase(buffer, submit_id, draw, draw.IsIndexed() ? 0x100u : 0x200u);
-	if (!mesh_active) {
+#if defined(__APPLE__)
+	const bool use_metal = m_context.GetGraphics().use_metal;
+#else
+	constexpr bool use_metal = false;
+#endif
+	if (!mesh_active && !use_metal) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
 	if (state.ps_active && !draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x300u);
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
-	if (!mesh_active) {
+	if (!mesh_active && !use_metal) {
 		CommitIndexBuffer(vk_buffer, index_binding);
 	}
 	const auto draw_dwords = ShaderRecompiler::IR::PushData::GraphicsDrawDwords(
@@ -1206,21 +1250,188 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		} else {
 			draw_data[0] = buffer.GetUserConfig().GetObjectId();
 		}
+#if defined(__APPLE__)
+		if (use_metal) {
+			UpdateMetalGraphicsPushDrawData(
+			    std::span<const uint32_t>(draw_data.data(), draw_dwords));
+		} else {
+			vk_buffer.pushConstants(pipeline.pipeline_layout, draw_stages, 0,
+			                        draw_dwords * sizeof(uint32_t), draw_data.data());
+		}
+#else
 		vk_buffer.pushConstants(pipeline.pipeline_layout, draw_stages, 0,
 		                        draw_dwords * sizeof(uint32_t), draw_data.data());
+#endif
 	}
 
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
 	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), state.depth_info,
 	                           rendering);
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
-	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
+	if (!use_metal) {
+		dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
+	}
 
 	LogDrawPhase(draw.Name(), "BeginRendering");
 	if (!draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x400u);
 	}
 	m_context.GetCommandScheduler().BeginRendering(rendering);
+#if defined(__APPLE__)
+	if (use_metal) {
+		auto* session = buffer.MetalSession();
+		EXIT_IF(session == nullptr || pipeline.metal_render == nullptr);
+		session->SetRenderPipeline(*pipeline.metal_render);
+		session->SetCullMode(pipeline.metal_cull_mode);
+		session->SetFrontFacing(pipeline.metal_front_facing);
+		session->SetFillMode(pipeline.metal_wireframe);
+		session->SetDepthClip(pipeline.metal_depth_clip);
+		dynamic_state.CommitMetal(m_context.GetGraphics(), *session, rendering.width,
+		                          rendering.height);
+		if (!mesh_active) {
+			const uint32_t vb_base =
+			    pipeline.metal_vs != nullptr ? pipeline.metal_vs->vertex_buffer_base_slot : 2u;
+			for (uint32_t i = 0; i < vertex_bindings.count; ++i) {
+				EXIT_IF(vertex_bindings.buffers[i] == nullptr);
+				auto* mtl_vb = ToMetalBuffer(vertex_bindings.buffers[i]);
+				EXIT_IF(mtl_vb == nullptr);
+				session->SetVertexBuffer(mtl_vb->NativeHandle(), vertex_bindings.offsets[i],
+				                         vb_base + i);
+			}
+		}
+		CommitMetalGraphicsBindings(buffer, pipeline, *session);
+		if (!draw.IsIndexed()) {
+			SetDrawDebugPhase(buffer, submit_id, draw, 0x500u);
+		}
+		if (!pipeline.metal_cull_all) {
+			if (mesh_active) {
+				session->DrawMeshThreadgroups(mesh_groups, draw.instance_count, 1);
+			} else if (pipeline.metal_rect_list) {
+				const uint32_t rect_count = draw.index_count / 3u;
+				if (rect_count > 0u) {
+					struct MetalRectListParams {
+						int32_t  base_vertex   = 0;
+						uint32_t base_instance = 0;
+						uint32_t indexed       = 0;
+						uint32_t index_is_u32  = 0;
+						uint32_t ib_sub_offset = 0;
+						float    vp_width      = 1.0f;
+						float    vp_height     = 1.0f;
+						uint32_t pad           = 0;
+					} params {};
+					params.base_instance = emit.first_instance;
+					if (dynamic_state.num_viewports != 0) {
+						const auto& vp  = dynamic_state.viewports[0];
+						params.vp_width = vp.width < 0.0f ? -vp.width : vp.width;
+						params.vp_height = vp.height < 0.0f ? -vp.height : vp.height;
+					}
+					if (!(params.vp_width > 0.0f) || !(params.vp_height > 0.0f)) {
+						params.vp_width  = static_cast<float>(rendering.width);
+						params.vp_height = static_cast<float>(rendering.height);
+					}
+					if (draw.IsIndexed()) {
+						auto* ib_mtl = ToMetalBuffer(index_binding.buffer);
+						EXIT_IF(ib_mtl == nullptr);
+						const uint64_t ib_aligned = index_binding.offset & ~3ull;
+						params.base_vertex        = emit.vertex_offset;
+						params.indexed            = 1u;
+						params.index_is_u32 =
+						    (index_binding.type == vk::IndexType::eUint32) ? 1u : 0u;
+						params.ib_sub_offset =
+						    static_cast<uint32_t>(index_binding.offset & 3ull);
+						session->SetVertexBuffer(ib_mtl->NativeHandle(), ib_aligned, 21u);
+					} else {
+						static constexpr uint32_t kDummyIb = 0;
+						params.base_vertex = static_cast<int32_t>(emit.first_vertex);
+						session->SetVertexBytes(&kDummyIb, sizeof(kDummyIb), 21u);
+					}
+					session->SetVertexBytes(&params, sizeof(params), 22u);
+					session->DrawPrimitives(3u /*MTLPrimitiveTypeTriangle*/, 0u,
+					                        rect_count * 6u, draw.instance_count,
+					                        emit.first_instance);
+				}
+			} else {
+				const auto prim = ucfg.GetPrimType();
+				if (prim == Prospero::PrimitiveType::kTriFan ||
+				    prim == Prospero::PrimitiveType::kPolygon ||
+				    prim == Prospero::PrimitiveType::kQuadListLegacy) {
+					std::vector<uint32_t> tri_indices;
+					auto                  read_index = [&](uint32_t idx) -> uint32_t {
+						if (!draw.IsIndexed()) {
+							return emit.first_vertex + idx;
+						}
+						const uint8_t* ptr = nullptr;
+						if (index_source.host_data != nullptr) {
+							ptr = static_cast<const uint8_t*>(index_source.host_data);
+						} else {
+							auto* mtl_ib = ToMetalBuffer(index_binding.buffer);
+							EXIT_IF(mtl_ib == nullptr || mtl_ib->Mapped() == nullptr);
+							ptr = mtl_ib->Mapped() + index_binding.offset;
+						}
+						if (index_binding.type == vk::IndexType::eUint32) {
+							uint32_t v = 0;
+							std::memcpy(&v, ptr + idx * sizeof(uint32_t), sizeof(v));
+							return v;
+						}
+						uint16_t v = 0;
+						std::memcpy(&v, ptr + idx * sizeof(uint16_t), sizeof(v));
+						return v;
+					};
+					if (prim == Prospero::PrimitiveType::kQuadListLegacy) {
+						EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
+						tri_indices.reserve((draw.index_count / 4u) * 6u);
+						for (uint32_t i = 0; i + 3u < draw.index_count; i += 4u) {
+							const uint32_t i0 = read_index(i + 0);
+							const uint32_t i1 = read_index(i + 1);
+							const uint32_t i2 = read_index(i + 2);
+							const uint32_t i3 = read_index(i + 3);
+							tri_indices.insert(tri_indices.end(), {i0, i1, i2, i0, i2, i3});
+						}
+					} else if (draw.index_count >= 3u) {
+						tri_indices.reserve((draw.index_count - 2u) * 3u);
+						const uint32_t i0 = read_index(0);
+						for (uint32_t i = 1; i + 1u < draw.index_count; ++i) {
+							tri_indices.insert(tri_indices.end(),
+							                   {i0, read_index(i), read_index(i + 1u)});
+						}
+					}
+					if (!tri_indices.empty()) {
+						auto& stream =
+						    m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+						const uint64_t ib_bytes = tri_indices.size() * sizeof(uint32_t);
+						const uint64_t ib_off   = stream.Copy(tri_indices.data(), ib_bytes, 16);
+						auto*          ib_mtl   = ToMetalBuffer(stream.Handle());
+						session->DrawIndexedPrimitives(
+						    3 /*MTLPrimitiveTypeTriangle*/,
+						    static_cast<uint32_t>(tri_indices.size()), 1 /*u32*/,
+						    ib_mtl->NativeHandle(), ib_off, draw.instance_count,
+						    draw.IsIndexed() ? emit.vertex_offset : 0, emit.first_instance);
+					}
+				} else if (draw.IsIndexed()) {
+					auto* ib_mtl = ToMetalBuffer(index_binding.buffer);
+					EXIT_IF(ib_mtl == nullptr);
+					session->DrawIndexedPrimitives(
+					    pipeline.metal_primitive_type, draw.index_count,
+					    index_binding.type == vk::IndexType::eUint32 ? 1u : 0u,
+					    ib_mtl->NativeHandle(), index_binding.offset, draw.instance_count,
+					    emit.vertex_offset, emit.first_instance);
+				} else {
+					session->DrawPrimitives(pipeline.metal_primitive_type, emit.first_vertex,
+					                        draw.index_count, draw.instance_count,
+					                        emit.first_instance);
+				}
+			}
+		}
+		if (!draw.IsIndexed()) {
+			SetDrawDebugPhase(buffer, submit_id, draw, 0x600u);
+		}
+		LogDrawPhase(draw.Name(), "DrawComplete");
+		if (!draw.IsIndexed()) {
+			SetDrawDebugPhase(buffer, submit_id, draw, 0x700u);
+		}
+		return;
+	}
+#endif
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	if (!draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x500u);

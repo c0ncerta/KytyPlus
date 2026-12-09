@@ -10,6 +10,7 @@
 #include <array>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler {
@@ -23,6 +24,9 @@ struct CompileOptions {
 	bool                        early_dump                 = false;
 	bool                        emit_debug_info            = false;
 	bool                        maintenance8_enabled       = false;
+	bool                        split_per_vertex_inputs    = false;
+	bool                        scalar_graphics_subgroups  = false;
+	bool                        emulate_int64_atomics      = false;
 	const char*                 dump_label                 = nullptr;
 	std::span<const uint32_t>   user_data;
 	std::span<const uint32_t>   back_code;
@@ -47,16 +51,22 @@ struct ShaderSource {
 	struct Call {
 		uint32_t instruction;
 		std::array<IR::Value, 2> target;
+		std::vector<std::pair<uint32_t, uint32_t>> crossed_dependencies;
 	};
 	struct Linked {
+		struct LeafSpan {
+			uint32_t code_offset = 0;
+			uint32_t word_count  = 0;
+		};
 		std::vector<uint32_t> code;
 		Decoder::Program decoded;
 		std::vector<uint32_t> observed_function;
+		std::vector<LeafSpan> leaves;
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
 	IR::ResourcePlan call_targets;
-	std::optional<Call> call;
+	std::vector<Call> calls;
 	std::optional<Linked> linked;
 	uint64_t revision = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> reads;

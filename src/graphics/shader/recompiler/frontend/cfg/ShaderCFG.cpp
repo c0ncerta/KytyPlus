@@ -976,15 +976,55 @@ public:
 		m_graph.expressions = {{ExprOp::Constant, 0}, {ExprOp::Constant, 1}};
 		m_graph.code_table_load_pcs = source.code_table_load_pcs;
 		m_root = New(Kind::Root);
-		std::vector<Node*> labels;
+
+		std::vector<std::vector<uint32_t>> inline_leaves(source.blocks.size());
+		std::vector<bool>                  is_inline_leaf(source.blocks.size(), false);
 		for (const auto& block: source.blocks) {
+			if (block.terminator.kind != TerminatorKind::Branch || !block.terminator.call_branch ||
+			    block.terminator.true_block == UINT32_MAX || block.terminator.true_block <= block.id) {
+				continue;
+			}
+			const uint32_t leaf_entry = block.terminator.true_block;
+			const uint32_t leaf_min_pc = source.blocks[leaf_entry].start_pc;
+			std::vector<uint32_t> pending {leaf_entry};
+			auto& leaf = inline_leaves[block.id];
+			while (!pending.empty()) {
+				const uint32_t current = pending.back();
+				pending.pop_back();
+				if (is_inline_leaf[current]) continue;
+				is_inline_leaf[current] = true;
+				leaf.push_back(current);
+				for (const uint32_t succ: source.blocks[current].successors) {
+					if (source.blocks[succ].start_pc >= leaf_min_pc && !is_inline_leaf[succ]) {
+						pending.push_back(succ);
+					}
+				}
+			}
+			SortUnique(leaf);
+		}
+		std::vector<uint32_t> layout;
+		layout.reserve(source.blocks.size());
+		for (uint32_t id = 0; id < source.blocks.size(); ++id) {
+			if (is_inline_leaf[id]) continue;
+			layout.push_back(id);
+			for (const uint32_t leaf_id: inline_leaves[id]) {
+				layout.push_back(leaf_id);
+			}
+		}
+		std::vector<uint32_t> layout_position(source.blocks.size(), UINT32_MAX);
+		for (uint32_t idx = 0; idx < layout.size(); ++idx) {
+			layout_position[layout[idx]] = idx;
+		}
+
+		std::vector<Node*> labels(source.blocks.size(), nullptr);
+		for (const uint32_t id: layout) {
 			auto* label = Insert(m_root, m_root->children.end(), Kind::Label);
-			label->id = block.id;
-			labels.push_back(label);
+			label->id = id;
+			labels[id] = label;
 		}
 		// Give every natural loop one backedge before eliminating gotos. Otherwise
 		// multiple latches become nested loops that retest the same exit predicate.
-		struct Continue { uint32_t header; uint32_t after; size_t body_size; Node* label; };
+		struct Continue { uint32_t header; uint32_t after; size_t after_pos; size_t body_size; Node* label; };
 		std::vector<Continue> continues;
 		for (const auto& loop: source.natural_loops) {
 			if (std::ranges::any_of(continues, [&](const auto& value) { return value.header == loop.header; }) ||
@@ -995,16 +1035,19 @@ public:
 					body.insert(body.end(), member.body_blocks.begin(), member.body_blocks.end());
 			}
 			SortUnique(body);
+			const auto after = *std::ranges::max_element(
+			    body, {}, [&](uint32_t block_id) { return layout_position[block_id]; });
 			auto* label = New(Kind::Label);
 			label->id = static_cast<uint32_t>(labels.size());
 			labels.push_back(label);
-			continues.push_back({loop.header, body.back(), body.size(), label});
+			continues.push_back({loop.header, after, layout_position[after], body.size(), label});
 		}
 		std::ranges::sort(continues, [](const auto& a, const auto& b) {
-			return a.after != b.after ? a.after < b.after : a.body_size < b.body_size;
+			return a.after_pos != b.after_pos ? a.after_pos < b.after_pos : a.body_size < b.body_size;
 		});
 		m_route_expressions.resize(labels.size(), UINT32_MAX);
-		for (const auto& block: source.blocks) {
+		for (const uint32_t id: layout) {
+			const auto& block = source.blocks[id];
 			auto* label = labels.at(block.id);
 			const auto end = std::next(label->position);
 			auto* code = Insert(m_root, end, Kind::Code);
@@ -1552,8 +1595,9 @@ Graph BuildGraph(const Decoder::Program& program) {
 		if (last.opcode == Opcode::S_ENDPGM) {
 			block.terminator.kind = TerminatorKind::Return;
 		} else if (last.opcode == Opcode::S_SWAPPC_B64 && last.branch_target != UINT32_MAX) {
-			block.terminator.kind = TerminatorKind::Branch;
-			block.terminator.true_block = block_at_pc(last.branch_target);
+			block.terminator.kind        = TerminatorKind::Branch;
+			block.terminator.call_branch = true;
+			block.terminator.true_block  = block_at_pc(last.branch_target);
 		} else if (last.opcode == Opcode::S_SETPC_B64) {
 			const auto& target_info = setpc_targets.at(last.pc);
 			if (target_info.indirect) {
@@ -1688,26 +1732,73 @@ bool MayWriteScalarRegister(const Decoder::Instruction& inst, uint32_t code) {
 }
 
 uint32_t FindScalarDefinition(const Decoder::Program& program, const Graph& graph,
-                              uint32_t before, uint32_t code) {
+                              uint32_t before, uint32_t code,
+                              std::vector<uint32_t>* crossed_swap_pcs) {
 	EXIT_IF(before >= program.instructions.size());
 	const auto found = std::ranges::find_if(graph.blocks, [before](const auto& block) {
 		return block.inst_begin <= before && before < block.inst_end;
 	});
 	EXIT_IF(found == graph.blocks.end());
-	const auto* block = &*found;
-	for (size_t depth = 0; depth < graph.blocks.size(); ++depth) {
-		for (uint32_t i = before; i > block->inst_begin;) {
-			const auto& inst = program.instructions[--i];
-			EXIT_IF(inst.opcode == Opcode::S_SWAPPC_B64);
-			if (MayWriteScalarRegister(inst, code)) return i;
+	const auto* start_block = &*found;
+
+	bool     has_reaching_def = false;
+	uint32_t reaching_def     = UINT32_MAX;
+	const auto record_def     = [&](uint32_t def) {
+		if (!has_reaching_def) {
+			has_reaching_def = true;
+			reaching_def     = def;
+			return;
 		}
-		if (block->id == graph.entry_block) return UINT32_MAX;
-		EXIT_IF(block->predecessors.size() != 1u);
-		block = graph.FindBlock(block->predecessors[0]);
-		EXIT_IF(block == nullptr);
-		before = block->inst_end;
+		if (def != reaching_def) {
+			EXIT("scalar shader call source has ambiguous reaching definitions");
+		}
+	};
+
+	std::vector<bool> visited_full(graph.blocks.size(), false);
+	std::deque<std::pair<const BasicBlock*, uint32_t>> worklist;
+	worklist.emplace_back(start_block, before);
+	while (!worklist.empty()) {
+		const auto [block, end_index] = worklist.front();
+		worklist.pop_front();
+		if (end_index == block->inst_end) {
+			if (visited_full[block->id]) {
+				continue;
+			}
+			visited_full[block->id] = true;
+		}
+		bool defined = false;
+		for (uint32_t i = end_index; i > block->inst_begin;) {
+			const auto& inst = program.instructions[--i];
+			if (MayWriteScalarRegister(inst, code)) {
+				EXIT_IF(inst.opcode == Opcode::S_SWAPPC_B64);
+				record_def(i);
+				defined = true;
+				break;
+			}
+			if (inst.opcode == Opcode::S_SWAPPC_B64 && crossed_swap_pcs != nullptr) {
+				AddUnique(*crossed_swap_pcs, i);
+			}
+		}
+		if (defined) {
+			continue;
+		}
+		if (block->id == graph.entry_block) {
+			record_def(UINT32_MAX);
+		} else {
+			EXIT_IF(block->predecessors.empty());
+		}
+		for (const auto pred_id: block->predecessors) {
+			const auto* pred = graph.FindBlock(pred_id);
+			EXIT_IF(pred == nullptr);
+			if (!visited_full[pred->id]) {
+				worklist.emplace_back(pred, pred->inst_end);
+			}
+		}
 	}
-	EXIT("scalar shader call source has cyclic reaching definitions");
+	if (!has_reaching_def) {
+		EXIT("scalar shader call source has cyclic reaching definitions");
+	}
+	return reaching_def;
 }
 
 std::string BranchConditionToString(BranchCondition condition) {

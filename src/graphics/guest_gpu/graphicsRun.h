@@ -68,8 +68,15 @@ private:
 		uint64_t                  flip_request_id   = 0;
 	};
 
+	struct QueuedScanSlice {
+		uint32_t                  queue_id = 0;
+		std::span<const uint32_t> commands;
+	};
+
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
+	void              PrewarmPendingCompute(const Submission&                submission,
+	                                        std::span<const QueuedScanSlice> queued);
 	bool              Process(Submission& submission);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);

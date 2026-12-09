@@ -2990,6 +2990,18 @@ uint64_t KYTY_SYSV_ABI AgcDcbEventWriteGetSize(uint8_t event_type) {
 	return (event_type & 0xfeu) == 0x38u ? 16u : 8u;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbAtomicMemGetSize() {
+	return 9 * sizeof(uint32_t);
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbEventWriteGetSize() {
+	return 2 * sizeof(uint32_t);
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbStallCommandBufferParserGetSize() {
+	return 2 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcAcbEventWrite(CommandBuffer* buf, uint8_t event_type,
                                          const volatile void* /*address*/) {
 	if (buf == nullptr) {

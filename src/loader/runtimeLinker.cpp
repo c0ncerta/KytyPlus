@@ -41,6 +41,7 @@
 #else
 #include <dlfcn.h>
 #if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
@@ -789,8 +790,13 @@ static bool IsDumpableRange(uint64_t addr, uint64_t size) {
 static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
+#if defined(__APPLE__) && defined(__x86_64__)
+	constexpr auto guest_range = Libs::LibKernel::Memory::InGuestAddressWindow;
+#else
+	constexpr auto guest_range = nullptr;
+#endif
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&
-	    Loader::X64InstructionEmulator::TryEmulate(info->native_context)) {
+	    Loader::X64InstructionEmulator::TryEmulate(info->native_context, guest_range)) {
 		return true;
 	}
 
@@ -1375,10 +1381,36 @@ static KYTY_MS_ABI uint8_t* TlsMainGetAddr() {
 	return g_tls_cached_main_tcb;
 }
 
-static void PatchProgram(Program* program, uint64_t address, uint64_t size) {
-	EXIT_IF(program == nullptr);
-	EXIT_IF(program->elf == nullptr);
+template <class Fn>
+static void ForEachTlsLoad(uint64_t address, uint64_t size, Fn&& fn) {
+	if (size < Jit::Jmp9::GetSize()) {
+		return;
+	}
 
+	// Begin at the FS segment prefix. A preceding 0x66 may belong to another
+	// instruction; a genuine operand-size prefix can stay in front of Jmp9's REX.W.
+	EXIT_IF(Jit::Jmp9::GetSize() != 9);
+
+	auto* start_ptr = reinterpret_cast<uint8_t*>(address);
+	auto* end_ptr   = start_ptr + size - Jit::Jmp9::GetSize();
+
+	for (auto* ptr = start_ptr; ptr <= end_ptr; ptr++) {
+		const int reg = Jit::TlsRegStub::DecodeLoadReg(ptr);
+		if (reg >= 0) {
+			fn(ptr, reg);
+			ptr += Jit::Jmp9::GetSize() - 1;
+		}
+	}
+}
+
+static uint64_t CountTlsLoads(uint64_t address, uint64_t size) {
+	uint64_t count = 0;
+	ForEachTlsLoad(address, size, [&](uint8_t*, int) { ++count; });
+	return count;
+}
+
+static void PatchProgram(uint64_t tls_handler, uint64_t address, uint64_t size,
+                         uint64_t* tls_trampoline_cursor, uint64_t tls_trampoline_end) {
 	if (size >= 12) {
 		// Replace guest stack-canary/errno stores through fs:[0x28] with nops.
 		// Windows x64 cannot host guest FS directly, and an unpatched shared-library access faults
@@ -1403,56 +1435,41 @@ static void PatchProgram(Program* program, uint64_t address, uint64_t size) {
 		}
 	}
 
-	if (!program->elf->IsShared() && program->tls.handler_vaddr != 0) {
-		// Replace:
-		//   66 66 66
-		//   mov <reg>, qword ptr fs:[0x00]
-		// with:
-		//   call <handler>
-		//   mov <reg>,rax
-		//   nop ...
-		const uint8_t tls_pattern[5] = {0x64, 0x48, 0x8B, 0x00, 0x25};
+	if (tls_handler != 0) {
+		EXIT_IF(tls_trampoline_cursor == nullptr);
 
-		EXIT_IF(Jit::Call9::GetSize() != 9);
+		ForEachTlsLoad(address, size, [&](uint8_t* ptr, int reg) {
+			LOGF("Patch tls at addr: [%016" PRIx64 "]\n", reinterpret_cast<uint64_t>(ptr));
 
-		auto* start_ptr = reinterpret_cast<uint8_t*>(address);
-		auto* end_ptr   = start_ptr + size - Jit::Call9::GetSize();
+			EXIT_NOT_IMPLEMENTED(reg == 4u);
+			EXIT_IF(*tls_trampoline_cursor > tls_trampoline_end ||
+			        tls_trampoline_end - *tls_trampoline_cursor < Jit::TlsSiteStub::GetSize());
 
-		for (auto* ptr = start_ptr; ptr <= end_ptr; ptr++) {
-			auto*  inst_ptr     = ptr;
-			size_t prefix_count = 0;
-			while (prefix_count < 3 && inst_ptr < start_ptr + size && *inst_ptr == 0x66) {
-				inst_ptr++;
-				prefix_count++;
-			}
+			const uint64_t site_addr   = reinterpret_cast<uint64_t>(ptr);
+			const uint64_t stub_addr   = *tls_trampoline_cursor;
+			const uint64_t handler_dst =
+			    (reg == 0 ? tls_handler : tls_handler + Jit::TlsRegStub::GetOffset(reg));
 
-			const size_t inst_size = prefix_count + Jit::Call9::GetSize();
-			if (inst_ptr + Jit::Call9::GetSize() > start_ptr + size) {
-				break;
-			}
+			// Emit per-site trampoline so rsp steps below the 128-byte SysV red zone before call.
+			auto* stub = new (reinterpret_cast<void*>(stub_addr)) Jit::TlsSiteStub;
+			EXIT_IF(!stub->SetHandler(handler_dst));
+			EXIT_IF(!stub->SetReturn(site_addr + Jit::Jmp9::GetSize()));
 
-			const uint8_t modrm = inst_ptr[3];
-			if (memcmp(inst_ptr, tls_pattern, 3) == 0 && (modrm & 0xc7u) == 0x04u &&
-			    inst_ptr[4] == tls_pattern[4] &&
-			    *reinterpret_cast<const uint32_t*>(inst_ptr + 5) == 0) {
-				LOGF("Patch tls at addr: [%016" PRIx64 "]\n", reinterpret_cast<uint64_t>(ptr));
+			auto* code = new (ptr) Jit::Jmp9;
+			EXIT_IF(!code->SetFunc(stub_addr));
 
-				const auto reg = (modrm >> 3u) & 7u;
-				EXIT_NOT_IMPLEMENTED(reg == 4u);
-
-				auto* code = new (ptr) Jit::Call9;
-				code->SetFunc(reg == 0
-				                  ? program->tls.handler_vaddr
-				                  : program->tls.handler_vaddr + Jit::TlsRegStub::GetOffset(reg));
-				if (inst_size > Jit::Call9::GetSize()) {
-					std::memset(ptr + Jit::Call9::GetSize(), 0x90,
-					            inst_size - Jit::Call9::GetSize());
-				}
-				ptr += inst_size - 1;
-			}
-		}
+			*tls_trampoline_cursor += Jit::TlsSiteStub::GetSize();
+		});
 	}
 }
+
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+void TestPatchGuestTls(uint64_t handler, uint64_t address, uint64_t size) {
+	uint64_t       cursor = handler + Jit::TlsSiteStub::GetTestTrampolineOffset();
+	const uint64_t end    = handler + Jit::SafeCall::GetSize();
+	PatchProgram(handler, address, size, &cursor, end);
+}
+#endif
 
 uint64_t RuntimeLinker::GetEntry() {
 	// EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -2496,6 +2513,13 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	}
 
 	// program->elf->SetBaseVAddr(program->base_vaddr);
+	struct PendingExecSegment {
+		uint64_t                    addr         = 0;
+		uint64_t                    size         = 0;
+		Common::VirtualMemory::Mode mode         = {};
+		bool                        skip_protect = false;
+	};
+	std::vector<PendingExecSegment> exec_segments;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	std::vector<std::pair<uint64_t, uint64_t>> executable_segments;
 	uint64_t                                   eh_frame_header_addr = 0;
@@ -2517,6 +2541,34 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			     magic_enum::enum_name(mode).data());
 
 			program->elf->LoadSegment(segment_addr, phdr[i].p_offset, segment_file_size);
+
+#if defined(__APPLE__) && defined(__x86_64__)
+			// This build keeps its next fixed reservation in a writable data cursor.
+			// Seed it before guest startup; normal fixed/no-overwrite checks still apply.
+			if (!is_shared && program->file_name.filename() == "eboot.bin" &&
+			    phdr[i].p_type == PT_LOAD && phdr[i].p_flags == (PF_R | PF_W) &&
+			    phdr[i].p_vaddr == 0xa3f0000 && segment_file_size == 0x7ee4b6) {
+				const auto* opt_in = std::getenv("KYTY_PPSA38500_MACOS_ARENA");
+				if (opt_in != nullptr && std::strcmp(opt_in, "1") == 0) {
+					constexpr uint8_t expected[CC_SHA256_DIGEST_LENGTH] = {
+					    0xfd, 0x24, 0x21, 0xe5, 0x09, 0x41, 0xca, 0xe4, 0x7f, 0x80, 0xf7,
+					    0xa1, 0xac, 0xa9, 0x39, 0xcd, 0x81, 0xd9, 0xeb, 0x08, 0x29, 0xd7,
+					    0xf1, 0xd7, 0x87, 0x97, 0x64, 0x63, 0x9b, 0x50, 0x80, 0x30};
+					uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+					auto* data = reinterpret_cast<uint8_t*>(segment_addr);
+					CC_SHA256(data, static_cast<CC_LONG>(segment_file_size), digest);
+					constexpr size_t cursor_offset = 0xaaf1c00 - 0xa3f0000;
+					uint64_t cursor;
+					std::memcpy(&cursor, data + cursor_offset, sizeof(cursor));
+					if (std::memcmp(digest, expected, sizeof(expected)) == 0 &&
+					    cursor == 0x1000000000ull) {
+						constexpr uint64_t base = 0x8000000000ull;
+						std::memcpy(data + cursor_offset, &base, sizeof(base));
+						LOGF("PPSA38500: initial guest allocation cursor = 0x%016" PRIx64 "\n", base);
+					}
+				}
+			}
+#endif
 
 			// Guard: an executable segment whose bytes are not x86-64 machine code means
 			// the eboot payload is still encrypted. KytyPlus does not (and must not)
@@ -2560,21 +2612,15 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			                     mode == Common::VirtualMemory::Mode::NoAccess);
 
 			if (Common::VirtualMemory::IsExecute(mode)) {
-				PatchProgram(program, segment_addr, segment_memory_size);
+				exec_segments.push_back({segment_addr, segment_memory_size, mode, skip_protect});
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 				if (use_red_zone_protection) {
 					executable_segments.emplace_back(segment_addr, segment_file_size);
 				}
 #endif
-			}
-
-			if (!skip_protect) {
+			} else if (!skip_protect) {
 				Libs::LibKernel::Memory::SetProgramMemoryProtection(segment_addr,
 				                                                    segment_memory_size, mode);
-
-				if (Common::VirtualMemory::IsExecute(mode)) {
-					Common::VirtualMemory::FlushInstructionCache(segment_addr, segment_memory_size);
-				}
 			}
 		}
 
@@ -2607,6 +2653,51 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			eh_frame_header_size = phdr[i].p_memsz;
 		}
 #endif
+	}
+
+	uint64_t tls_trampoline_cursor = 0;
+	uint64_t tls_trampoline_end    = 0;
+	if (!is_shared) {
+		uint64_t tls_site_count = 0;
+		for (const auto& seg: exec_segments) {
+			tls_site_count += CountTlsLoads(seg.addr, seg.size);
+		}
+		if (tls_site_count > 0) {
+			EXIT_IF(tls_site_count > UINT64_MAX / Jit::TlsSiteStub::GetSize());
+			const uint64_t raw_size = tls_site_count * Jit::TlsSiteStub::GetSize();
+			EXIT_IF(raw_size > UINT64_MAX - (GUEST_PAGE_SIZE - 1));
+			program->tls.trampoline_size  = AlignUp(raw_size, GUEST_PAGE_SIZE);
+			program->tls.trampoline_vaddr = Libs::LibKernel::Memory::AllocateProgramMemory(
+			    program->base_vaddr + program->mapped_size, program->tls.trampoline_size,
+			    Common::VirtualMemory::Mode::ExecuteReadWrite, "tls_trampoline");
+			EXIT_IF(program->tls.trampoline_vaddr == 0);
+			tls_trampoline_cursor = program->tls.trampoline_vaddr;
+			tls_trampoline_end    = program->tls.trampoline_vaddr + program->tls.trampoline_size;
+			if (tls_trampoline_end > g_desired_base_addr) {
+				g_desired_base_addr +=
+				    CODE_BASE_INCR *
+				    (1 + (tls_trampoline_end - g_desired_base_addr) / CODE_BASE_INCR);
+			}
+			LOGF("tls_sites              = %" PRIu64 "\n"
+			     "tls_trampoline_vaddr   = 0x%016" PRIx64 "\n"
+			     "tls_trampoline_size    = 0x%016" PRIx64 "\n",
+			     tls_site_count, program->tls.trampoline_vaddr, program->tls.trampoline_size);
+		}
+	}
+	for (const auto& seg: exec_segments) {
+		PatchProgram(is_shared ? 0 : program->tls.handler_vaddr, seg.addr, seg.size,
+		             &tls_trampoline_cursor, tls_trampoline_end);
+		if (!seg.skip_protect) {
+			Libs::LibKernel::Memory::SetProgramMemoryProtection(seg.addr, seg.size, seg.mode);
+			Common::VirtualMemory::FlushInstructionCache(seg.addr, seg.size);
+		}
+	}
+	if (program->tls.trampoline_vaddr != 0) {
+		EXIT_IF(!Libs::LibKernel::Memory::ProtectGuestMemory(
+		    program->tls.trampoline_vaddr, program->tls.trampoline_size,
+		    Common::VirtualMemory::Mode::Execute));
+		Common::VirtualMemory::FlushInstructionCache(program->tls.trampoline_vaddr,
+		                                             program->tls.trampoline_size);
 	}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -2669,6 +2760,12 @@ void RuntimeLinker::DeleteProgram(Program* p) {
 #endif
 		EXIT_IF(
 		    !Libs::LibKernel::Memory::FreeGuestMemory(program->base_vaddr, program->mapped_size));
+	}
+
+	if (program->tls.trampoline_vaddr != 0 || program->tls.trampoline_size != 0) {
+		EXIT_IF(program->tls.trampoline_vaddr == 0 || program->tls.trampoline_size == 0);
+		EXIT_IF(!Libs::LibKernel::Memory::FreeGuestMemory(program->tls.trampoline_vaddr,
+		                                                  program->tls.trampoline_size));
 	}
 
 	if (program->custom_call_plt_vaddr != 0 || program->custom_call_plt_num != 0) {
@@ -3014,7 +3111,7 @@ void RuntimeLinker::SetupTlsHandler(Program* program) {
 
 	code->SetFunc(TlsMainGetAddr);
 
-	for (uint8_t reg = 1; reg < 8; reg++) {
+	for (uint8_t reg = 1; reg < 16; reg++) {
 		if (reg == 4) {
 			continue;
 		}

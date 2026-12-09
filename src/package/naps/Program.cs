@@ -11,6 +11,7 @@ internal sealed class NapsExtractor : IDisposable
     int u2cStart, cblockStart;
     readonly long mountSize;
     long metadataBase;
+    long metadataEnd;
     readonly List<long> boundaries = new();
     readonly Dictionary<int, byte[]> cache = new();
     readonly Queue<int> cacheOrder = new();
@@ -184,7 +185,7 @@ internal sealed class NapsExtractor : IDisposable
                               $"cost={(bestCost == long.MaxValue ? -1 : bestCost)} (legacy u2c=0x{legacyU:X} cblocks=0x{legacyC:X})");
     }
 
-    public NapsExtractor(string path, string? debugPasscode = null)
+    public NapsExtractor(string path, string? debugPasscode = null, bool plaintextOnly = false)
     {
         backing = new FileGameImage(path);
         pkg = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -201,7 +202,10 @@ internal sealed class NapsExtractor : IDisposable
                               $"inodes={U64(sb, 0x30)} pprplain={sb.AsSpan(0x370, 16).SequenceEqual("PPRPLAIN-NOAUTH!"u8)} " +
                               $"image=0x{imageBase:X}+0x{imageSize:X} cnt=0x{cntBase:X}");
         if ((U16(sb, 0x1c) & 4) != 0 && !sb.AsSpan(0x370, 16).SequenceEqual("PPRPLAIN-NOAUTH!"u8))
+        {
+            if (plaintextOnly) throw new InvalidDataException("Direct NAPS mounting requires a plaintext package");
             decrypted = FakePackage.OpenPs5Debug(backing, debugPasscode ?? new string('0', 32));
+        }
         // Signed 32-bit outer dinodes are packed in the block after the data-first superblock.
         if ((U16(sb, 0x1c) & 3) != 1) throw new InvalidDataException("Unsupported outer inode variant");
         int count = checked((int)U64(sb, 0x30));
@@ -344,7 +348,9 @@ internal sealed class NapsExtractor : IDisposable
     byte[] MetadataBlock(int block)
     {
         if (cache.TryGetValue(block, out var found)) return found;
-        byte[] decoded = Decode(U2C(block), 0x40000);
+        long remaining = (metadataEnd == 0 ? mountSize : metadataEnd) - (long)block * 0x40000;
+        if (remaining <= 0) throw new InvalidDataException("Metadata read past the filesystem");
+        byte[] decoded = Decode(U2C(block), (int)Math.Min(remaining, 0x40000));
         if (Environment.GetEnvironmentVariable("KYTY_NAPS_DUMP") is string dump && dump.Length > 0)
             File.WriteAllBytes(System.IO.Path.Combine(dump, $"naps-{block:X}.bin"), decoded);
         cache[block] = decoded; cacheOrder.Enqueue(block);
@@ -353,7 +359,7 @@ internal sealed class NapsExtractor : IDisposable
     }
     byte[] Logical(long offset, int length)
     {
-        Range(mountSize, offset, length);
+        Range(metadataEnd == 0 ? mountSize : metadataEnd, offset, length);
         var output = new byte[length]; int done = 0;
         while (done < length)
         {
@@ -388,6 +394,15 @@ internal sealed class NapsExtractor : IDisposable
                     byte[] sb = Logical(candidate, 0x100);
                     if (U64(sb, 0) != 2 || U64(sb, 8) != 20130315) continue;
                     metadataBase = candidate;
+                    // The last compressed metadata block can end before the padded NAPS mount.
+                    long unit = U32(sb, 0x20);
+                    ulong blocks = U64(sb, 0x38);
+                    if (unit != 0 && blocks <= (ulong)(mountSize / unit))
+                    {
+                        long end = (long)blocks * unit;
+                        if (end > candidate && mountSize - end < 0x40000)
+                            metadataEnd = end;
+                    }
                     Console.WriteLine($"Decoded metadata: {Convert.ToHexString(sb.AsSpan(0, 64))}");
                     Console.WriteLine($"NAPS: metadata at 0x{candidate:X}, run base mode {mode}" +
                                       (tried > 1 ? $", {tried} boundaries tested" : ""));
@@ -400,7 +415,7 @@ internal sealed class NapsExtractor : IDisposable
             $"None of the {tried} highest block boundaries decoded as the PS5 PFS superblock");
     }
     record Node(ushort Mode, long Size, long Offset);
-    List<(string Path, long Offset, long Size)> ReadTree()
+    List<(string Path, long Offset, long Size)> ReadTree(string? onlyFile = null)
     {
         byte[] sb = Logical(metadataBase, 0x100);
         int blockSize = checked((int)U32(sb, 0x20));
@@ -438,14 +453,18 @@ internal sealed class NapsExtractor : IDisposable
                         throw new InvalidDataException($"Unsafe package filename in inode {inode}, directory offset 0x{node.Offset:X}, record 0x{d:X}: {Convert.ToHexString(directory.AsSpan(d, Math.Min(size, 128)))}");
                     bool root = !user && name == "uroot";
                     string path = root ? "" : prefix.Length == 0 ? name : prefix + "/" + name;
-                    if (type == 3) Walk(child, path, user || root, depth + 1);
-                    else if (type == 2 && user) result.Add((path, nodes[child].Offset, nodes[child].Size));
+                    if (type == 3 && (onlyFile == null || root ||
+                        (user && onlyFile.StartsWith(path + "/", StringComparison.Ordinal))))
+                        Walk(child, path, user || root, depth + 1);
+                    else if (type == 2 && user && (onlyFile == null || path == onlyFile))
+                        result.Add((path, nodes[child].Offset, nodes[child].Size));
                 }
                 d += size;
             }
         }
         Walk(0, "", false, 0);
-        if (result.Count == 0) throw new InvalidDataException("Inner filesystem contains no application files");
+        if (result.Count == 0) throw new InvalidDataException(onlyFile == null
+            ? "Inner filesystem contains no application files" : $"File not found in application tree: {onlyFile}");
         return result;
     }
     static string SafeDestination(string root, string path)
@@ -482,20 +501,68 @@ internal sealed class NapsExtractor : IDisposable
         while (done < size)
         {
             while (C(index).Run) ++index;
-            Block block = C(index); int amount = (int)Math.Min(0x40000, size - done);
-            byte[] data;
-            // Stored blocks keep the file bytes verbatim. The cblock's COffset
-            // span may include alignment padding before the next record, so
-            // a span at least as large as the requested file tail is not a
-            // Kraken payload even when its predictor bits are set.
-            int storedSpan = (C(index + 1).COffset - block.COffset) & 0x3ffff;
-            if (storedSpan >= amount || (storedSpan == 0 && amount == 0x40000))
-                data = Inner(DiskOffset(index), amount);
-            else data = Decode(index, amount);
+            int amount = (int)Math.Min(0x40000, size - done);
+            byte[] data = ReadFileBlock(index, amount);
             output.Write(data); done += amount; ++index; progress.Add(amount);
         }
     }
-    int ExtractMetadata(string output)
+    byte[] ReadFileBlock(int index, int amount)
+    {
+        int span = (C(index + 1).COffset - C(index).COffset) & 0x3ffff;
+        // A stored tail can have padding up to the next record.
+        return span >= amount || (span == 0 && amount == 0x40000)
+            ? Inner(DiskOffset(index), amount) : Decode(index, amount);
+    }
+
+    sealed class MemberImage(NapsExtractor owner, long start, long size) : GameImage
+    {
+        public override long Length => size;
+        readonly List<int> records = new();
+        int last = -1;
+        byte[] buffer = Array.Empty<byte>();
+
+        public override void Read(long offset, Span<byte> destination)
+        {
+            GameImage.Range(size, offset, destination.Length);
+            while (!destination.IsEmpty)
+            {
+                int block = checked((int)(offset / 0x40000));
+                if (block != last)
+                {
+                    int record = records.Count == 0 ? owner.FindFileBlock(start) : records[^1] + 1;
+                    while (records.Count <= block)
+                    {
+                        while (owner.C(record).Run) ++record;
+                        records.Add(record++);
+                    }
+                    int length = (int)Math.Min(0x40000, size - (long)block * 0x40000);
+                    buffer = owner.ReadFileBlock(records[block], length);
+                    last = block;
+                }
+                int inside = (int)(offset % 0x40000);
+                int take = Math.Min(destination.Length, buffer.Length - inside);
+                buffer.AsSpan(inside, take).CopyTo(destination);
+                destination = destination[take..];
+                offset += take;
+            }
+        }
+    }
+
+    public List<GameImageEntry> MountedFiles()
+    {
+        var result = new List<GameImageEntry>();
+        foreach (var e in ReadTree())
+        {
+            Range(mountSize, e.Offset, e.Size);
+            result.Add(new GameImageEntry(e.Path, new MemberImage(this, e.Offset, e.Size)));
+        }
+        foreach (var e in MetadataEntries())
+            if (!result.Any(f => f.Path == e.Path))
+                result.Add(new GameImageEntry(e.Path, backing.Slice(e.Offset, e.Size)));
+        return result;
+    }
+
+    IEnumerable<(string Path, long Offset, long Size)> MetadataEntries()
     {
         byte[] header = Read(cntBase, 0x40);
         int count = checked((int)B32(header, 0x10)); long tableOffset = B32(header, 0x18);
@@ -511,7 +578,6 @@ internal sealed class NapsExtractor : IDisposable
                 names = Read(cntBase + B32(table, p + 16), size);
             }
         }
-        int written = 0;
         for (int i = 0; i < count; ++i)
         {
             int p = i * 32; uint id = B32(table, p), nameOffset = B32(table, p + 4);
@@ -523,9 +589,17 @@ internal sealed class NapsExtractor : IDisposable
             string name = System.Text.Encoding.UTF8.GetString(names, (int)nameOffset, end - (int)nameOffset);
             if (name.Split('/').Any(c => c.Length == 0 || c is "." or ".." || c.IndexOfAny(new[] { ':', '\\' }) >= 0))
                 throw new InvalidDataException("Unsafe CNT metadata filename");
-            string dest = SafeDestination(output, "sce_sys/" + name);
+            yield return ("sce_sys/" + name, cntBase + B32(table, p + 16), B32(table, p + 20));
+        }
+    }
+    int ExtractMetadata(string output)
+    {
+        int written = 0;
+        foreach (var (path, start, length) in MetadataEntries())
+        {
+            string dest = SafeDestination(output, path);
             if (File.Exists(dest)) continue;
-            long size = B32(table, p + 20), offset = cntBase + B32(table, p + 16);
+            long size = length, offset = start;
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(dest)!);
             using var target = new FileStream(dest, FileMode.CreateNew, FileAccess.Write);
             while (size > 0) { int amount = (int)Math.Min(size, 0x100000); target.Write(Read(offset, amount)); offset += amount; size -= amount; }
@@ -535,14 +609,13 @@ internal sealed class NapsExtractor : IDisposable
     }
     public int Extract(string output, bool listOnly, string? onlyFile = null)
     {
-        var entries = ReadTree();
+        var entries = ReadTree(listOnly ? null : onlyFile);
         Console.WriteLine($"NAPS: application tree contains {entries.Count} files");
         if (listOnly)
         {
             foreach (var e in entries) Console.WriteLine($"{e.Path}\t0x{e.Offset:X}\t{e.Size}");
             return 0;
         }
-        if (onlyFile != null) entries = entries.Where(e => e.Path == onlyFile).ToList();
         Directory.CreateDirectory(output);
         if (Directory.EnumerateFileSystemEntries(output).Any()) throw new IOException("Extraction directory must be empty");
         if (Environment.GetEnvironmentVariable("KYTY_NAPS_TRACE") == "1")

@@ -6,6 +6,12 @@
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
+#elif defined(__APPLE__) && defined(__x86_64__)
+#include <cstddef>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/ucontext.h>
+#include <sched.h>
 #elif !defined(__APPLE__)
 #include <sched.h>
 #include <ucontext.h>
@@ -1007,7 +1013,70 @@ static bool TryEmulateDescriptorOps(ucontext_t* context) {
 
 #endif
 
-bool TryEmulate(void* native_context) {
+#if defined(__APPLE__) && defined(__x86_64__)
+static bool ReadMacInstruction(uint64_t rip, void* dest, size_t size) {
+	mach_vm_size_t received = 0;
+	return mach_vm_read_overwrite(mach_task_self(), rip, size,
+	                              reinterpret_cast<mach_vm_address_t>(dest), &received) == KERN_SUCCESS &&
+	       received == size;
+}
+
+// Darwin stores XMM0..15 consecutively inside the saved floating point state.
+static uint8_t* MacXmm(ucontext_t* context, unsigned reg) {
+	using FpState = decltype(context->uc_mcontext->__fs);
+	static_assert(sizeof(FpState::__fpu_xmm0) == 16);
+	static_assert(offsetof(FpState, __fpu_xmm15) == offsetof(FpState, __fpu_xmm0) + 15 * 16);
+	return reinterpret_cast<uint8_t*>(&context->uc_mcontext->__fs) +
+	       offsetof(FpState, __fpu_xmm0) + reg * 16;
+}
+
+static bool EmulateMacSse4a(ucontext_t* context, uint8_t prefix) {
+	auto& rip = context->uc_mcontext->__ss.__rip;
+	uint8_t code[7];
+	if (!ReadMacInstruction(rip, code, 4)) return false;
+	size_t pos = 1;
+	uint8_t rex = 0;
+	if ((code[pos] & 0xf0) == 0x40) {
+		rex = code[pos++];
+		if (!ReadMacInstruction(rip, code, 5)) return false;
+	}
+	if (code[pos++] != 0x0f) return false;
+	const auto op = code[pos++];
+	if (op != 0x78 && op != 0x79) return false;
+	const auto modrm = code[pos++];
+	const bool insert = prefix == 0xf2;
+	const bool immediate = op == 0x78;
+	if ((modrm & 0xc0) != 0xc0 || (!insert && immediate && (modrm & 0x38) != 0))
+		return false;
+	const unsigned rm = (modrm & 7) | ((rex & 1) << 3);
+	const unsigned reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+	auto* destination = MacXmm(context, !insert && immediate ? rm : reg);
+	uint64_t dst[2], src[2];
+	std::memcpy(src, MacXmm(context, rm), sizeof(src));
+	std::memcpy(dst, destination, sizeof(dst));
+	unsigned length, index;
+	if (immediate) {
+		if (!ReadMacInstruction(rip + pos, code + pos, 2)) return false;
+		length = code[pos++];
+		index = code[pos++];
+	} else {
+		const auto control = src[insert ? 1 : 0];
+		length = control & 63;
+		index = (control >> 8) & 63;
+	}
+	if (insert) {
+		dst[0] = InsertBitField(dst[0], src[0], length, index);
+	} else {
+		dst[0] = ExtractBitField(dst[0], length, index);
+		dst[1] = 0;
+	}
+	std::memcpy(destination, dst, sizeof(dst));
+	rip += pos;
+	return true;
+}
+#endif
+
+bool TryEmulate(void* native_context, [[maybe_unused]] GuestRangeCheck guest_range) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	auto* context = static_cast<PCONTEXT>(native_context);
 	return TryEmulateMonitorxMwaitx(context) || TryEmulateMwait(context) || TryEmulateSse4a(context) ||
@@ -1022,6 +1091,44 @@ bool TryEmulate(void* native_context) {
 	       TryEmulateXgetbvXsetbv(context) || TryEmulateRdmsrWrmsr(context) || TryEmulateClzero(context) ||
 	       TryEmulateRdpmc(context) || TryEmulateRdpru(context) || TryEmulateRdpid(context) ||
 	       TryEmulateCacheFlush(context) || TryEmulateDescriptorOps(context);
+#elif defined(__APPLE__) && defined(__x86_64__)
+	auto* context = static_cast<ucontext_t*>(native_context);
+	if (context == nullptr || context->uc_mcontext == nullptr) return false;
+	auto& state = context->uc_mcontext->__ss;
+	if (guest_range != nullptr && !guest_range(state.__rip, 3)) return false;
+	// Signal context: use the kernel's checked transfers. A protected or unmapped
+	// page must fail without taking another fault inside the handler.
+	uint8_t opcode[3];
+	mach_vm_size_t received = 0;
+	if (!ReadMacInstruction(state.__rip, opcode, sizeof(opcode))) return false;
+	if (opcode[0] == 0x66 || opcode[0] == 0xf2) return EmulateMacSse4a(context, opcode[0]);
+	if (guest_range == nullptr || opcode[0] != 0x0f || opcode[1] != 0x01) return false;
+	switch (opcode[2]) {
+		case 0xfc: { // CLZERO
+			static constexpr uint8_t zeros[64] {};
+			const uint64_t line = state.__rax & ~uint64_t{63};
+			if (!guest_range(line, sizeof(zeros)) ||
+			    mach_vm_write(mach_task_self(), line, reinterpret_cast<vm_offset_t>(zeros), sizeof(zeros)) != KERN_SUCCESS) return false;
+			break;
+		}
+		case 0xfa: { // MONITORX, no extensions or hints
+			if (static_cast<uint32_t>(state.__rcx) != 0 || static_cast<uint32_t>(state.__rdx) != 0 ||
+			    !guest_range(state.__rax, 1)) return false;
+			uint8_t sample;
+			if (mach_vm_read_overwrite(mach_task_self(), state.__rax, 1,
+			                           reinterpret_cast<mach_vm_address_t>(&sample), &received) != KERN_SUCCESS ||
+			    received != 1) return false;
+			break;
+		}
+		case 0xfb: // MWAITX, timed wait. As on Linux, yield and let the guest recheck.
+			if (static_cast<uint32_t>(state.__rcx) != 2) return false;
+			::sched_yield();
+			break;
+		default:
+			return false;
+	}
+	state.__rip += sizeof(opcode);
+	return true;
 #else
 	(void)native_context;
 	return false;

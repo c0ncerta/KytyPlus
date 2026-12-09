@@ -5,8 +5,13 @@
 #include "common/common.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <map>
+#include <memory>
 #include <mutex>
 #include <tuple>
 #include <vector>
@@ -14,6 +19,7 @@
 
 namespace Libs::Graphics {
 
+class MetalBackend;
 struct VulkanImage;
 
 struct GraphicContext {
@@ -46,6 +52,12 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+#if defined(__APPLE__)
+	bool                               use_metal     = false;
+	MetalBackend*                      metal_backend = nullptr;
+	void*                              metal_device  = nullptr;
+	void*                              metal_queue   = nullptr;
+#endif
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -60,7 +72,14 @@ struct GraphicContext {
 		std::scoped_lock lock(m_format_properties_mutex);
 		auto [it, inserted] = m_format_properties.try_emplace(format);
 		if (inserted) {
-			physical_device.getFormatProperties(format, &it->second);
+#if defined(__APPLE__)
+			if (use_metal) {
+				MetalQueryFormatProperties(metal_device, format, it->second);
+			} else
+#endif
+			{
+				physical_device.getFormatProperties(format, &it->second);
+			}
 		}
 		return it->second;
 	}
@@ -76,8 +95,16 @@ struct GraphicContext {
 		auto [it, inserted] =
 		    m_image_format_properties.try_emplace(Key {format, type, tiling, usage, flags});
 		if (inserted) {
-			it->second.first = physical_device.getImageFormatProperties(format, type, tiling, usage,
-			                                                            flags, &it->second.second);
+#if defined(__APPLE__)
+			if (use_metal) {
+				it->second.first = MetalQueryImageFormatProperties(metal_device, format, type,
+				                                                   usage, flags, &it->second.second);
+			} else
+#endif
+			{
+				it->second.first = physical_device.getImageFormatProperties(
+				    format, type, tiling, usage, flags, &it->second.second);
+			}
 		}
 		if (properties != nullptr) {
 			*properties = it->second.second;
@@ -94,13 +121,23 @@ struct GraphicContext {
 		return alignment != 0 ? alignment : 1;
 	}
 
+#if defined(__APPLE__)
+	void               InitializeMetalContext(MetalBackend& backend);
+#endif
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyAllocator();
 	void               LogMemoryBudget() const;
 	// Prints what the driver recorded about a device loss. Call only after a Vulkan call has
 	// returned eErrorDeviceLost; the query is a driver call on a dead device.
 	void               LogDeviceFault() const;
-	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
+	[[nodiscard]] bool CanReportMemoryUsage() const noexcept {
+#if defined(__APPLE__)
+		if (use_metal) {
+			return true;
+		}
+#endif
+		return memory_budget_ext_enabled;
+	}
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
 	// out_result receives the underlying VkResult, which callers cannot infer from the boolean:
@@ -143,7 +180,10 @@ struct VulkanImage {
 	vk::Image                     image       = nullptr;
 	VulkanImageState              state;
 	std::vector<VulkanImageState> subresource_states;
-	VmaAllocation                allocation = nullptr;
+	VmaAllocation                 allocation = nullptr;
+#if defined(__APPLE__)
+	std::unique_ptr<MetalTexture> metal_texture;
+#endif
 };
 
 

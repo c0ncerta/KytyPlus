@@ -2,6 +2,11 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalHandles.h"
+#include "graphics/metal/metalRuntime.h"
+#include "graphics/metal/metalShaderAbi.h"
+#endif
 #include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_depth_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_promote_d16_spv.h"
@@ -37,6 +42,11 @@ TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
 	static_assert(sizeof(TilingParams) <= UINT16_MAX && PipelineCount <= UINT16_MAX);
 	static_assert(sizeof(Tiling) == 16);
 	static_assert(sizeof(Conversion) == 32);
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return;
+	}
+#endif
 	std::array<vk::DescriptorSetLayoutBinding, 3> bindings {};
 	for (uint32_t index = 0; index < 2; index++) {
 		bindings[index] = {index, vk::DescriptorType::eStorageBuffer, 1,
@@ -66,6 +76,11 @@ TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
 }
 
 TileManager::~TileManager() {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return;
+	}
+#endif
 	for (auto pipeline: m_pipelines) {
 		if (pipeline != nullptr) {
 			m_graphics.device.destroyPipeline(pipeline, nullptr);
@@ -258,6 +273,115 @@ vk::Pipeline TileManager::GetPipeline(uint32_t slot) {
 	return m_pipelines[slot];
 }
 
+#if defined(__APPLE__)
+static std::unique_ptr<MetalComputePipeline> CompileMetalTilerPipeline(
+    void* mtl_device, std::span<const uint32_t> spirv,
+    std::span<const MetalSpecConstantValue> spec_values, const char* label) {
+	MetalAbiOptions opts {};
+	opts.use_argument_buffers = true;
+	const auto translated     = TranslateSpirvToMslWithAbi(spirv, opts);
+	if (!translated.ok) {
+		EXIT("Metal TileManager SPIR-V translation failed (%s): %s\n", label,
+		     translated.error.c_str());
+	}
+	std::string err;
+	auto pso = MetalComputePipeline::Compile(mtl_device, translated, spec_values, &err);
+	if (pso == nullptr) {
+		EXIT("Metal TileManager pipeline compile failed (%s): %s\n", label, err.c_str());
+	}
+	return pso;
+}
+
+const MetalComputePipeline& TileManager::GetMetalPipeline(uint32_t slot) {
+	EXIT_IF(slot >= m_metal_pipelines.size());
+	if (m_metal_pipelines[slot] != nullptr) {
+		return *m_metal_pipelines[slot];
+	}
+	struct Shader {
+		const uint32_t* code;
+		size_t          words;
+	};
+	static constexpr std::array<Shader, FamilyCount> shaders {{
+	    {GPU_TILER_STANDARD256_SPV, std::size(GPU_TILER_STANDARD256_SPV)},
+	    {GPU_TILER_STANDARD4_SPV, std::size(GPU_TILER_STANDARD4_SPV)},
+	    {GPU_TILER_STANDARD4_3D_SPV, std::size(GPU_TILER_STANDARD4_3D_SPV)},
+	    {GPU_TILER_STANDARD64_SPV, std::size(GPU_TILER_STANDARD64_SPV)},
+	    {GPU_TILER_STANDARD64_3D_SPV, std::size(GPU_TILER_STANDARD64_3D_SPV)},
+	    {GPU_TILER_PRT_SPV, std::size(GPU_TILER_PRT_SPV)},
+	    {GPU_TILER_PRT_3D_SPV, std::size(GPU_TILER_PRT_3D_SPV)},
+	    {GPU_TILER_RENDER_TARGET_SPV, std::size(GPU_TILER_RENDER_TARGET_SPV)},
+	    {GPU_TILER_DEPTH_SPV, std::size(GPU_TILER_DEPTH_SPV)},
+	}};
+	const uint32_t element_index   = slot % BytesPerElementCount;
+	const uint32_t direction_index = slot / (FamilyCount * BytesPerElementCount);
+	const uint32_t family_index    = (slot / BytesPerElementCount) % FamilyCount;
+	const std::array<MetalSpecConstantValue, 2> specs {{
+	    {0, 1u << element_index, false},
+	    {1, direction_index, false},
+	}};
+	m_metal_pipelines[slot] = CompileMetalTilerPipeline(
+	    m_graphics.metal_device, {shaders[family_index].code, shaders[family_index].words}, specs,
+	    "TileManager");
+	return *m_metal_pipelines[slot];
+}
+
+void TileManager::DispatchMetalCompute(const MetalComputePipeline& pipeline, vk::Buffer source,
+                                       uint64_t source_offset, uint64_t source_range,
+                                       vk::Buffer target, uint64_t target_offset,
+                                       uint64_t target_range,
+                                       const vk::DescriptorBufferInfo* params_ubo,
+                                       const void* push_data, size_t push_size, uint32_t groups_x,
+                                       uint32_t groups_y) {
+	static_cast<void>(source_range);
+	static_cast<void>(target_range);
+	auto* session = m_scheduler.Current().MetalSession();
+	auto* src_buf = ToMetalBuffer(source);
+	auto* dst_buf = ToMetalBuffer(target);
+	EXIT_IF(session == nullptr || src_buf == nullptr || dst_buf == nullptr);
+
+	std::array<MetalArgumentBufferItem, 3> items {};
+	uint32_t                               item_count = 2;
+	items[0] = {MetalArgumentBufferItem::Type::Buffer, 0, src_buf->NativeHandle(), source_offset};
+	items[1] = {MetalArgumentBufferItem::Type::Buffer, 1, dst_buf->NativeHandle(), target_offset};
+	MetalBuffer* ubo_buf = nullptr;
+	if (params_ubo != nullptr && params_ubo->buffer != nullptr) {
+		ubo_buf = ToMetalBuffer(params_ubo->buffer);
+		EXIT_IF(ubo_buf == nullptr);
+		items[2] = {MetalArgumentBufferItem::Type::Buffer, 2, ubo_buf->NativeHandle(),
+		            params_ubo->offset};
+		item_count = 3;
+	}
+	const uint64_t arg_len = pipeline.ArgumentBufferLength(0);
+	EXIT_IF(arg_len == 0);
+	void*    arg_mtl_buf = nullptr;
+	uint64_t arg_offset  = 0;
+	EXIT_IF(!session->AllocateArgumentSlice(m_graphics.metal_device, arg_len, arg_mtl_buf,
+	                                        arg_offset));
+	std::string err;
+	if (!pipeline.EncodeArgumentBuffer(
+	        0, std::span<const MetalArgumentBufferItem>(items.data(), item_count), arg_mtl_buf,
+	        arg_offset, nullptr, &err)) {
+		EXIT("Metal TileManager EncodeArgumentBuffer failed: %s\n", err.c_str());
+	}
+	session->SetComputePipeline(pipeline);
+	session->SetComputeBuffer(arg_mtl_buf, arg_offset, 0);
+	if (push_data != nullptr && push_size > 0) {
+		session->SetComputeBytes(push_data, push_size, 1);
+	}
+	if (src_buf->NativeHandle() == dst_buf->NativeHandle()) {
+		session->UseComputeResource(dst_buf->NativeHandle(), true);
+	} else {
+		session->UseComputeResource(src_buf->NativeHandle(), false);
+		session->UseComputeResource(dst_buf->NativeHandle(), true);
+	}
+	if (ubo_buf != nullptr) {
+		session->UseComputeResource(ubo_buf->NativeHandle(), false);
+	}
+	session->DispatchThreadgroups(groups_x, groups_y, 1);
+	session->ComputeMemoryBarrier(true, false);
+}
+#endif
+
 void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
                          vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
                          const Tiling& tiling, bool clear_target) {
@@ -275,6 +399,32 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	                     target_capacity % 4 != 0);
 
 	m_scheduler.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto* session = m_scheduler.Current().MetalSession();
+		auto* dst_buf = ToMetalBuffer(target);
+		EXIT_IF(session == nullptr || dst_buf == nullptr);
+		if (clear_target) {
+			std::string err;
+			if (!session->FillBuffer32(m_graphics.metal_device, *dst_buf, target_offset,
+			                           target_capacity, 0, &err)) {
+				EXIT("Metal TileManager FillBuffer32 failed: %s\n", err.c_str());
+			}
+		}
+		const vk::DescriptorBufferInfo params_info {m_stream_buffer.Handle(), tiling.params_offset,
+		                                            tiling.params_size};
+		const uint64_t groups   = (uint64_t {tiling.num_texels} + 63u) / 64u;
+		const uint32_t groups_y = static_cast<uint32_t>(
+		    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
+		const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
+		EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
+		DispatchMetalCompute(GetMetalPipeline(tiling.pipeline_slot), source,
+		                     source_descriptor_offset, source_range, target,
+		                     target_descriptor_offset, target_range, &params_info, nullptr, 0,
+		                     groups_x, groups_y);
+		return;
+	}
+#endif
 	auto                    command = m_scheduler.Current().Handle();
 	vk::BufferMemoryBarrier barriers[3] {};
 	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
@@ -434,40 +584,65 @@ uint32_t TileManager::ConversionRows(uint64_t offset, uint64_t row_stride, uint6
 
 void TileManager::ConvertD16(Result source, Result target, D16Direction direction, bool d32,
                              const D16Layout& layout) {
-	vk::Pipeline* pipeline_pointer = nullptr;
-	if (direction == D16Direction::Promote) {
-		pipeline_pointer = d32 ? &m_d16_to_d32 : &m_d16_to_d24;
-	} else {
-		pipeline_pointer = d32 ? &m_d32_to_d16 : &m_d24_to_d16;
-	}
-	auto& pipeline = *pipeline_pointer;
-	if (pipeline == nullptr) {
-		const uint32_t                   value = d32 ? 1u : 0u;
-		const vk::SpecializationMapEntry entry {0, 0, sizeof(value)};
-		const vk::SpecializationInfo     specialization {1, &entry, sizeof(value), &value};
-		const uint32_t*                  code  = nullptr;
-		size_t                           words = 0;
-		if (direction == D16Direction::Promote) {
-			code  = GPU_TILER_PROMOTE_D16_SPV;
-			words = std::size(GPU_TILER_PROMOTE_D16_SPV);
-		} else {
-			code  = GPU_TILER_DEMOTE_D16_SPV;
-			words = std::size(GPU_TILER_DEMOTE_D16_SPV);
+#if defined(__APPLE__)
+	const MetalComputePipeline* metal_pipeline = nullptr;
+	if (m_graphics.use_metal) {
+		auto& slot = (direction == D16Direction::Promote)
+		                 ? (d32 ? m_metal_d16_to_d32 : m_metal_d16_to_d24)
+		                 : (d32 ? m_metal_d32_to_d16 : m_metal_d24_to_d16);
+		if (slot == nullptr) {
+			const MetalSpecConstantValue spec {0, d32 ? 1u : 0u, false};
+			const std::span<const uint32_t> spv =
+			    (direction == D16Direction::Promote)
+			        ? std::span<const uint32_t>(GPU_TILER_PROMOTE_D16_SPV)
+			        : std::span<const uint32_t>(GPU_TILER_DEMOTE_D16_SPV);
+			slot = CompileMetalTilerPipeline(m_graphics.metal_device, spv,
+			                                 std::span<const MetalSpecConstantValue>(&spec, 1),
+			                                 "D16Convert");
 		}
-		const auto module = CompileSPV({code, words}, m_graphics.device);
-		vk::PipelineShaderStageCreateInfo stage {};
-		stage.stage               = vk::ShaderStageFlagBits::eCompute;
-		stage.module              = module;
-		stage.pName               = "main";
-		stage.pSpecializationInfo = &specialization;
-		vk::ComputePipelineCreateInfo create {};
-		create.stage  = stage;
-		create.layout = m_pipeline_layout;
-		const auto result =
-		    m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
-		m_graphics.device.destroyShaderModule(module, nullptr);
-		RequireVulkanSuccess(result, "create D16 conversion pipeline");
+		metal_pipeline = slot.get();
 	}
+#endif
+	vk::Pipeline* pipeline_pointer = nullptr;
+#if defined(__APPLE__)
+	if (!m_graphics.use_metal) {
+#endif
+		if (direction == D16Direction::Promote) {
+			pipeline_pointer = d32 ? &m_d16_to_d32 : &m_d16_to_d24;
+		} else {
+			pipeline_pointer = d32 ? &m_d32_to_d16 : &m_d24_to_d16;
+		}
+		auto& pipeline = *pipeline_pointer;
+		if (pipeline == nullptr) {
+			const uint32_t                   value = d32 ? 1u : 0u;
+			const vk::SpecializationMapEntry entry {0, 0, sizeof(value)};
+			const vk::SpecializationInfo     specialization {1, &entry, sizeof(value), &value};
+			const uint32_t*                  code  = nullptr;
+			size_t                           words = 0;
+			if (direction == D16Direction::Promote) {
+				code  = GPU_TILER_PROMOTE_D16_SPV;
+				words = std::size(GPU_TILER_PROMOTE_D16_SPV);
+			} else {
+				code  = GPU_TILER_DEMOTE_D16_SPV;
+				words = std::size(GPU_TILER_DEMOTE_D16_SPV);
+			}
+			const auto module = CompileSPV({code, words}, m_graphics.device);
+			vk::PipelineShaderStageCreateInfo stage {};
+			stage.stage               = vk::ShaderStageFlagBits::eCompute;
+			stage.module              = module;
+			stage.pName               = "main";
+			stage.pSpecializationInfo = &specialization;
+			vk::ComputePipelineCreateInfo create {};
+			create.stage  = stage;
+			create.layout = m_pipeline_layout;
+			const auto result =
+			    m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
+			m_graphics.device.destroyShaderModule(module, nullptr);
+			RequireVulkanSuccess(result, "create D16 conversion pipeline");
+		}
+#if defined(__APPLE__)
+	}
+#endif
 
 	const uint64_t source_element =
 	    direction == D16Direction::Promote ? sizeof(uint16_t) : sizeof(uint32_t);
@@ -495,6 +670,61 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 	EXIT_IF(source.size < source_barrier_size || target.size < target_barrier_size);
 
 	m_scheduler.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
+		const auto  descriptor_alignment =
+		    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
+		const auto rows_for = [&](Result buffer, uint64_t relative, uint64_t stride,
+		                          uint64_t active, uint32_t remaining) {
+			EXIT_IF(relative > buffer.size || buffer.offset > UINT64_MAX - relative);
+			const auto offset = buffer.offset + relative;
+			return ConversionRows(offset, stride, active, remaining, descriptor_alignment,
+			                      limits.maxStorageBufferRange, limits.maxComputeWorkGroupCount[1]);
+		};
+		const auto groups_x = (static_cast<uint64_t>(layout.width) + 63u) / 64u;
+		EXIT_IF(groups_x == 0 || groups_x > limits.maxComputeWorkGroupCount[0]);
+		for (uint32_t layer = 0; layer < layout.layers; layer++) {
+			for (uint32_t row = 0; row < layout.height;) {
+				const auto source_relative =
+				    layout.source_slice_stride * layer + layout.source_row_stride * row;
+				const auto target_relative =
+				    layout.target_slice_stride * layer + layout.target_row_stride * row;
+				const auto remaining = layout.height - row;
+				const auto rows      = std::min(
+                    rows_for(source, source_relative, layout.source_row_stride, source_active,
+                             remaining),
+                    rows_for(target, target_relative, layout.target_row_stride, target_active,
+                             remaining));
+				EXIT_IF(rows == 0);
+				const auto source_span =
+				    static_cast<uint64_t>(rows - 1) * layout.source_row_stride + source_active;
+				const auto target_span =
+				    static_cast<uint64_t>(rows - 1) * layout.target_row_stride + target_active;
+				const auto source_binding = BindStorage(
+				    {source.buffer, source.offset + source_relative, source.size - source_relative},
+				    source_span);
+				const auto target_binding = BindStorage(
+				    {target.buffer, target.offset + target_relative, target.size - target_relative},
+				    target_span);
+				Conversion push {};
+				push.src_base     = source_binding.base;
+				push.dst_base     = target_binding.base;
+				push.width        = layout.width;
+				push.height       = rows;
+				push.source_pitch = static_cast<uint32_t>(layout.source_row_stride);
+				push.target_pitch = static_cast<uint32_t>(layout.target_row_stride);
+				DispatchMetalCompute(*metal_pipeline, source_binding.info.buffer,
+				                     source_binding.info.offset, source_binding.info.range,
+				                     target_binding.info.buffer, target_binding.info.offset,
+				                     target_binding.info.range, nullptr, &push, sizeof(push),
+				                     static_cast<uint32_t>(groups_x), rows);
+				row += rows;
+			}
+		}
+		return;
+	}
+#endif
 	auto                    command = m_scheduler.Current().Handle();
 	vk::BufferMemoryBarrier barriers[2] {};
 	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -519,7 +749,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 	command.pipelineBarrier(
 	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
 	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline_pointer);
 	const auto& limits              = m_graphics.GetPhysicalDeviceProperties().limits;
 	const auto descriptor_alignment = std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
 	const auto rows_for = [&](Result buffer, uint64_t relative, uint64_t stride, uint64_t active,
@@ -598,6 +828,30 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	        input.size / element_bytes > UINT32_MAX ||
 	        output.size < input.size);
 	const auto pixels = static_cast<uint32_t>(input.size / element_bytes);
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		if (m_metal_color_transform == nullptr) {
+			m_metal_color_transform = CompileMetalTilerPipeline(
+			    m_graphics.metal_device, std::span<const uint32_t>(GPU_TILER_COLOR_TRANSFORM_SPV),
+			    {}, "ColorTransform");
+		}
+		const auto input_binding  = BindStorage(input, input.size);
+		const auto output_binding = BindStorage(output, input.size);
+		m_scheduler.EndRendering();
+		Conversion push {};
+		push.src_base        = input_binding.base;
+		push.dst_base        = output_binding.base;
+		push.width           = pixels;
+		push.color_transform = static_cast<uint32_t>(transform);
+		push.to_host         = to_host;
+		DispatchMetalCompute(*m_metal_color_transform, input_binding.info.buffer,
+		                     input_binding.info.offset, input_binding.info.range,
+		                     output_binding.info.buffer, output_binding.info.offset,
+		                     output_binding.info.range, nullptr, &push, sizeof(push),
+		                     (pixels + 63u) / 64u, 1);
+		return;
+	}
+#endif
 	if (m_color_transform == nullptr) {
 		const auto module = CompileSPV(GPU_TILER_COLOR_TRANSFORM_SPV, m_graphics.device);
 		vk::PipelineShaderStageCreateInfo stage {};

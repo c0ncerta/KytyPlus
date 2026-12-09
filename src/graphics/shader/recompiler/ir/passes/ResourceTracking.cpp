@@ -14,6 +14,7 @@
 #include <span>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #define XXH_INLINE_ALL
 #include <xxhash.h>
@@ -371,7 +372,52 @@ public:
 		m_info.samplers.clear();
 		m_info.sampled_pairs.clear();
 		m_info.uses_dma = false;
-		m_shader_writes = HasShaderMemoryWrites(program);
+		for (const auto* block: program.blocks) {
+			for (const auto& inst: *block) {
+				if (IsUncheckedAddressWrite(inst)) {
+					m_has_address_writes = true;
+					break;
+				}
+			}
+			if (m_has_address_writes) break;
+		}
+	}
+
+	bool IsUncheckedAddressWrite(const Inst& inst) const {
+		if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::Write) return false;
+		const auto index = inst.Flags<MemoryFlags>().index;
+		if (index >= m_program.memory_info.size()) return true;
+		const auto& memory = m_program.memory_info[index];
+		if (memory.kind == ResourceKind::Scratch) return false;
+		return !(memory.kind == ResourceKind::Flat && memory.address_is_full &&
+		         IsNoncanonicalFlatAddress(inst.Arg(2), inst.Arg(inst.NumArgs() - 1)) &&
+		         memory.data_bits == 32u && m_program.scratch_dwords != 0);
+	}
+
+	bool InstWritesMemory(const Inst& inst) const {
+		const auto op = inst.GetOpcode();
+		const auto buffer = BufferAccessOf(op);
+		const auto image = ImageOpcodeInfoOf(op).access;
+		return buffer == BufferAccess::Write || buffer == BufferAccess::Atomic ||
+		       image == ImageAccess::Write || image == ImageAccess::Atomic ||
+		       IsUncheckedAddressWrite(inst);
+	}
+
+	bool HasPriorMemoryWrite(const Block& branch) const {
+		if (m_has_address_writes) return true;
+		std::vector<const Block*> visited {&branch};
+		for (size_t i = 0; i < visited.size(); ++i) {
+			const auto* current = visited[i];
+			for (const auto& inst: *current) {
+				if (InstWritesMemory(inst)) return true;
+			}
+			for (const auto* pred: current->ImmPredecessors()) {
+				if (pred != nullptr && std::ranges::find(visited, pred) == visited.end()) {
+					visited.push_back(pred);
+				}
+			}
+		}
+		return false;
 	}
 
 	void Run() {
@@ -554,6 +600,7 @@ private:
 	struct ResolvedHandle {
 		const Inst* handle;
 		uint32_t pc;
+		bool sample_adjust = false;
 		DescriptorSource source;
 		Value planning_handle;
 	};
@@ -754,18 +801,23 @@ private:
 		if (term.kind != CFG::TerminatorKind::ConditionalBranch ||
 		    !((term.true_block == targets[0] && term.false_block == targets[1]) ||
 		      (term.false_block == targets[0] && term.true_block == targets[1])) ||
-		    !ValidateRuntimeValue(m_program, info.condition, m_shader_writes
-		        ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer) ||
-		    !ValidateRuntimeValue(m_program, inst->Arg(0)) ||
-		    !ValidateRuntimeValue(m_program, inst->Arg(1))) {
+		    !ValidateRuntimeValue(m_program, info.condition, RuntimeValueType::Integer) ||
+		    (!ValidateRuntimeValue(m_program, info.condition, RuntimeValueType::ImmutableInteger) &&
+		     HasPriorMemoryWrite(*branch))) {
+			return value;
+		}
+		const auto arg0 = LowerDescriptorValue(inst->Arg(0));
+		const auto arg1 = LowerDescriptorValue(inst->Arg(1));
+		if (!ValidateRuntimeValue(m_program, arg0) ||
+		    !ValidateRuntimeValue(m_program, arg1)) {
 			return value;
 		}
 		// Retain a host expression; replacing the GPU Phi would break SSA dominance.
 		const auto true_arg = term.true_block == targets[0] ? 0u : 1u;
 		auto&      selected = m_program.value_storage.emplace_back(ValueOpcode::SelectU32);
 		selected.SetArg(0, info.condition);
-		selected.SetArg(1, inst->Arg(true_arg));
-		selected.SetArg(2, inst->Arg(true_arg ^ 1u));
+		selected.SetArg(1, true_arg == 0u ? arg0 : arg1);
+		selected.SetArg(2, true_arg == 0u ? arg1 : arg0);
 		cached->second = Value(&selected);
 		return cached->second;
 	}
@@ -773,7 +825,8 @@ private:
 	void MakeSource(const Inst& handle, uint32_t width, bool sampler, bool sample_adjust,
 	                uint32_t base_reg, DescriptorSource& descriptor, uint32_t pc) {
 		const auto resolved = std::ranges::find_if(m_resolved_handles, [&](const auto& entry) {
-			return entry.handle == &handle && entry.pc == pc;
+			return entry.handle == &handle && entry.pc == pc &&
+			       entry.sample_adjust == sample_adjust;
 		});
 		if (resolved != m_resolved_handles.end()) {
 			descriptor = resolved->source;
@@ -798,7 +851,7 @@ private:
 			// Border color and its table index are unused unless a clamp axis selects border mode.
 			descriptor.dwords[3] = Value(0u);
 		}
-		m_resolved_handles.push_back({&handle, pc, descriptor, {}});
+		m_resolved_handles.push_back({&handle, pc, sample_adjust, descriptor, {}});
 	}
 
 	uint32_t ScalarReadBase(const Inst& read) const {
@@ -970,8 +1023,12 @@ private:
 		m_program.srt_plan_complete = true;
 	}
 
-	bool ValidateSource(const DescriptorSource& descriptor, uint32_t& bad_dword) const {
+	bool ValidateSource(const DescriptorSource& descriptor, uint32_t& bad_dword,
+	                    uint32_t ignore_dword = UINT32_MAX) const {
 		for (uint32_t i = 0; i < descriptor.dword_count; i++) {
+			if (i == ignore_dword) {
+				continue;
+			}
 			bad_dword = i;
 			if (descriptor.dwords[i].Resolve().GetType() != Type::U32) {
 				return false;
@@ -3035,9 +3092,7 @@ private:
 				const auto& access = *use.user;
 				if (use.operand != (sampler ? 1u : 0u) ||
 				    ImageOpcodeInfoOf(access.GetOpcode()).access == ImageAccess::None) return {};
-				if (sampler && (access.GetOpcode() != ValueOpcode::ImageSampleRaw ||
-				    (m_program.memory_info[access.Flags<MemoryFlags>().index].image_sample_flags &
-				     Decoder::ImageSampleFlagAdjust) != 0u)) return {};
+				if (sampler && access.GetOpcode() != ValueOpcode::ImageSampleRaw) return {};
 				const auto mask = access.Arg(access.NumArgs() - 1u);
 				return mask.GetType() == Type::U1 ? mask : Value {};
 			};
@@ -3151,6 +3206,46 @@ private:
 		return true;
 	}
 
+	bool TryMatchLegacyBufferSelector(Value key, const Inst& handle, bool indexed,
+	                                  uint32_t table_offset, uint32_t table_immediate,
+	                                  DescriptorSource::IndirectDescriptor& indirect) {
+		if (table_offset != 0u || table_immediate != 0u || indexed) return false;
+		const auto* lane_read = key.Resolve().TryInstruction();
+		if (lane_read == nullptr || lane_read->GetOpcode() != ValueOpcode::ReadFirstLane)
+			return false;
+		const Inst* selected = nullptr;
+		for (const auto& use: handle.Uses()) {
+			const auto* value = UniformizedMaterialValue(
+			    key, *use.user, use.user->Arg(use.user->NumArgs() - 1u));
+			if (value == nullptr || (selected != nullptr && selected != value)) return false;
+			selected = value;
+		}
+		if (selected == nullptr) return false;
+		const auto* read = selected->Arg(1).Resolve().TryInstruction();
+		uint32_t lane = 0;
+		if (read != nullptr && read->GetOpcode() == ValueOpcode::CompositeExtractU32x2) {
+			if (!ImmediateU32(read->Arg(1), lane) || lane >= 2u) return false;
+			read = read->Arg(0).Resolve().TryInstruction();
+			if (read == nullptr || read->GetOpcode() != ValueOpcode::LoadBufferU32x2) return false;
+		} else if (read == nullptr || read->GetOpcode() != ValueOpcode::LoadBufferU32) {
+			return false;
+		}
+		const auto& memory = m_program.memory_info[read->Flags<MemoryFlags>().index];
+		uint32_t offset = 1u, scalar = 1u;
+		if (memory.kind != ResourceKind::Buffer || memory.typed || memory.formatted ||
+		    !memory.idxen || memory.offen || memory.offset > UINT32_MAX - lane * 4u ||
+		    !ImmediateU32(read->Arg(2), offset) || offset != 0u ||
+		    !ImmediateU32(read->Arg(3), scalar) || scalar != 0u ||
+		    !EquivalentValue(m_program, selected->Arg(0), read->Arg(4))) return false;
+		DescriptorSource material_source;
+		if (!MakeRuntimeTableSource(*read, material_source) ||
+		    !BoundedSelectedIndex(read->Arg(1), read->Arg(4), indirect)) return false;
+		indirect.selector.emplace(DescriptorSource::IndirectDescriptor::SelectorRead{
+		    .source = InternSource(material_source),
+		    .offset = memory.offset + lane * 4u});
+		return true;
+	}
+
 	bool TryMakeIndirectBuffer(Inst& handle, const DescriptorSource& descriptor,
 	                           IndirectDescriptorPlan& plan) {
 		if (handle.GetOpcode() != ValueOpcode::GetBufferResource || handle.NumArgs() != 4u ||
@@ -3252,38 +3347,15 @@ private:
 			}
 			return finish();
 		}
-		if (table_source.dword_count != 4u || table_offset != 0u || table_immediate != 0u || indexed)
-			return false;
-		const auto* lane_read = key.Resolve().TryInstruction();
-		if (lane_read == nullptr || lane_read->GetOpcode() != ValueOpcode::ReadFirstLane)
-			return false;
-		const Inst* selected = nullptr;
-		for (const auto& use: handle.Uses()) {
-			const auto* value = UniformizedMaterialValue(
-			    key, *use.user, use.user->Arg(use.user->NumArgs() - 1u));
-			if (value == nullptr || (selected != nullptr && selected != value)) return false;
-			selected = value;
+		if (table_source.dword_count != 4u) return false;
+		if (TryMatchLegacyBufferSelector(key, handle, indexed, table_offset,
+		                                 table_immediate, indirect)) {
+			return finish();
 		}
-		const auto* read = selected->Arg(1).Resolve().TryInstruction();
-		uint32_t lane = 0;
-		if (read != nullptr && read->GetOpcode() == ValueOpcode::CompositeExtractU32x2) {
-			if (!ImmediateU32(read->Arg(1), lane) || lane >= 2u) return false;
-			read = read->Arg(0).Resolve().TryInstruction();
-			if (read == nullptr || read->GetOpcode() != ValueOpcode::LoadBufferU32x2) return false;
-		} else if (read == nullptr || read->GetOpcode() != ValueOpcode::LoadBufferU32) {
-			return false;
-		}
-		const auto& memory = m_program.memory_info[read->Flags<MemoryFlags>().index];
-		uint32_t offset = 1u, scalar = 1u;
-		if (memory.kind != ResourceKind::Buffer || memory.typed || memory.formatted ||
-		    !memory.idxen || memory.offen || memory.offset > UINT32_MAX - lane * 4u ||
-		    !ImmediateU32(read->Arg(2), offset) || offset != 0u ||
-		    !ImmediateU32(read->Arg(3), scalar) || scalar != 0u ||
-		    !EquivalentValue(m_program, selected->Arg(0), read->Arg(4))) return false;
-		if (!MakeRuntimeTableSource(*read, material_source) ||
-		    !BoundedSelectedIndex(read->Arg(1), read->Arg(4), indirect)) return false;
-		indirect.selector.emplace(DescriptorSource::IndirectDescriptor::SelectorRead{.source = InternSource(material_source),
-		                              .offset = memory.offset + lane * 4u});
+		// A bounded V# supplies every reachable descriptor without reading the GPU key.
+		// Separate U32 offsets could wrap each DWORD to a different table position.
+		if (!indexed || plan.split_offsets || plan.selection_anchor == nullptr) return false;
+		indirect.table_scalar = true;
 		return finish();
 	}
 
@@ -3470,9 +3542,12 @@ private:
 			return false;
 		if (std::ranges::any_of(handle.Uses(), [&](const Use& use) {
 			const auto op = use.user->GetOpcode();
-			if (op != ValueOpcode::ImageSampleRaw) return sampler || op != ValueOpcode::ImageGatherRaw;
-			return sampler && (m_program.memory_info[use.user->Flags<MemoryFlags>().index]
-			                       .image_sample_flags & Decoder::ImageSampleFlagAdjust) != 0u;
+			if (sampler) {
+				return op != ValueOpcode::ImageSampleRaw ||
+				    (m_program.memory_info[use.user->Flags<MemoryFlags>().index]
+				         .image_sample_flags & Decoder::ImageSampleFlagAdjust) != 0u;
+			}
+			return use.operand != 0u || ImageOpcodeInfoOf(op).access == ImageAccess::None;
 		})) return false;
 		// Normalize synchronized descriptor words to one GPU ordinal.
 		// Build the complete graph before changing IR so an unsupported leaf is transactional.
@@ -3632,11 +3707,12 @@ private:
 				}
 				const auto flags = inst.Flags<MemoryFlags>();
 				const auto& memory = m_program.memory_info[flags.index];
-				const auto plan_handle = [&](Value value, uint32_t width, uint32_t base, bool sampler) {
+				const auto plan_handle = [&](Value value, uint32_t width, uint32_t base, bool sampler,
+				                             bool sample_adjust = false) {
 					auto* handle = value.Resolve().TryInstruction();
 					if (handle == nullptr || FindIndirectDescriptor(*handle) != nullptr) return;
 					DescriptorSource descriptor;
-					MakeSource(*handle, width, sampler, false, base, descriptor, flags.pc);
+					MakeSource(*handle, width, sampler, sample_adjust, base, descriptor, flags.pc);
 					uint32_t bad_dword = 0;
 					if (ValidateSource(descriptor, bad_dword)) return;
 					IndirectDescriptorPlan plan;
@@ -3665,9 +3741,18 @@ private:
 						m_indirect_descriptors.push_back(std::move(plan));
 					}
 				};
-				if (inst.GetOpcode() == ValueOpcode::ImageSampleRaw &&
-				    (memory.image_sample_flags & Decoder::ImageSampleFlagAdjust) == 0u) {
-					plan_handle(inst.Arg(1), 4u, memory.sampler * 4u, true);
+				if (inst.GetOpcode() == ValueOpcode::ImageSampleRaw) {
+					const auto* sampler_handle = inst.Arg(1).Resolve().TryInstruction();
+					const bool sample_adjust = sampler_handle != nullptr &&
+					    !sampler_handle->Uses().empty() &&
+					    std::ranges::all_of(sampler_handle->Uses(), [&](const Use& use) {
+						    return use.operand == 1u &&
+						           use.user->GetOpcode() == ValueOpcode::ImageSampleRaw &&
+						           (m_program.memory_info[use.user->Flags<MemoryFlags>().index]
+						                .image_sample_flags &
+						            Decoder::ImageSampleFlagAdjust) != 0u;
+					    });
+					plan_handle(inst.Arg(1), 4u, memory.sampler * 4u, true, sample_adjust);
 				}
 				plan_handle(inst.Arg(0), IndirectBufferAccess(inst) ? 4u : 8u,
 				            memory.resource * 4u, false);
@@ -3675,9 +3760,41 @@ private:
 		}
 	}
 
+	bool HasUnscalarizedLaneValue(Value value) const {
+		std::vector<const Inst*> worklist;
+		std::unordered_set<const Inst*> visited;
+		const auto push = [&](Value item) {
+			if (const auto* inst = item.Resolve().TryInstruction();
+			    inst != nullptr && visited.insert(inst).second) {
+				worklist.push_back(inst);
+			}
+		};
+		push(value);
+		while (!worklist.empty()) {
+			const auto* inst = worklist.back();
+			worklist.pop_back();
+			const auto op = inst->GetOpcode();
+			// Wave-scalarization barriers collapse per-lane expressions into a single scalar.
+			if (op == ValueOpcode::ReadFirstLane || op == ValueOpcode::ReadLane) {
+				continue;
+			}
+			if (op == ValueOpcode::LaneId) {
+				return true;
+			}
+			if (op == ValueOpcode::GetBuiltin && inst->NumArgs() >= 1u &&
+			    inst->Arg(0) != Value(static_cast<uint32_t>(StageInputKind::WorkgroupId))) {
+				return true;
+			}
+			for (size_t i = 0; i < inst->NumArgs(); ++i) {
+				push(inst->Arg(i));
+			}
+		}
+		return false;
+	}
+
 	bool GetHandle(Value value, ValueOpcode expected, uint32_t width, uint32_t pc,
 	               uint32_t base_reg, Inst*& handle, uint32_t& source, bool sampler = false,
-	               bool sample_adjust = false) {
+	               bool sample_adjust = false, bool write_access = false) {
 		handle = value.Resolve().TryInstruction();
 		if (handle == nullptr || handle->GetOpcode() != expected) {
 			Fail(pc, fmt::format("memory operation requires {}", ValueOpcodeName(expected)));
@@ -3686,9 +3803,16 @@ private:
 		MakeSource(*handle, width, sampler, sample_adjust, base_reg, descriptor, pc);
 		uint32_t bad_dword = 0;
 		if (!ValidateSource(descriptor, bad_dword)) {
+			// Buffer writes only fall back to IndirectBuffer when base/stride/format words stay
+			// host-valid and only word 2 (NUM_RECORDS) is GPU-computed, keeping broken table/Phi
+			// tracking errors strict.
+			uint32_t unused = 0;
 			if (expected == ValueOpcode::GetBufferResource &&
 			    std::all_of(descriptor.dwords.begin(), descriptor.dwords.begin() + width,
-			                [](Value word) { return word.Resolve().GetType() == Type::U32; })) {
+			                [](Value word) { return word.Resolve().GetType() == Type::U32; }) &&
+			    (!write_access ||
+			     (ValidateSource(descriptor, unused, 2u) &&
+			      !HasUnscalarizedLaneValue(descriptor.dwords[2])))) {
 				return false;
 			}
 			Fail(pc, fmt::format("{} dword {} is not a valid runtime value",
@@ -3895,13 +4019,15 @@ private:
 			if (indirect != nullptr) {
 				source = indirect->source;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
-			               memory.resource * 4u, handle, source)) {
+			               memory.resource * 4u, handle, source, false, false,
+			               buffer != BufferAccess::Read)) {
 				if (memory.kind != (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
 				                                                        : ResourceKind::Buffer) ||
-				    !memory.SupportsIndirectBufferLoad(op)) {
+				    !memory.SupportsIndirectBufferAccess(op)) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
-					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted X load");
+					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4 access, or "
+					     "32-bit formatted load");
 				}
 				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 				m_info.uses_dma                         = true;
@@ -4039,7 +4165,7 @@ private:
 	std::vector<MemoryPatch>                   m_memory_patches;
 	std::vector<IndirectDescriptorPlan>             m_indirect_descriptors;
 	std::map<const Inst*, Value>              m_descriptor_values;
-	bool                                       m_shader_writes = false;
+	bool                                       m_has_address_writes = false;
 };
 
 UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& decoded,

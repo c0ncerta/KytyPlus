@@ -4,10 +4,21 @@
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalHandles.h"
+#endif
 
 namespace Libs::Graphics {
 
 SamplerCache::~SamplerCache() {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		m_metal_samplers.clear();
+		m_samplers.clear();
+		return;
+	}
+#endif
 	for (const auto& [key, sampler]: m_samplers) {
 		(void)key;
 		m_graphics.device.destroySampler(sampler, nullptr);
@@ -149,6 +160,63 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 		sampler_info.compareEnable    = VK_FALSE;
 		sampler_info.mipLodBias       = 0.0f;
 	}
+
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto to_mtl_addr = [](uint8_t clamp) -> uint32_t {
+			switch (static_cast<Prospero::SamplerClampMode>(clamp)) {
+				case Prospero::SamplerClampMode::kWrap: return 2u; // MTLSamplerAddressModeRepeat
+				case Prospero::SamplerClampMode::kMirror: return 3u; // MirrorRepeat
+				case Prospero::SamplerClampMode::kClampLastTexel:
+				case Prospero::SamplerClampMode::kMirrorOnceLastTexel:
+				case Prospero::SamplerClampMode::kMirrorOnceHalfBorder:
+				case Prospero::SamplerClampMode::kMirrorOnceBorder:
+					return 0u; // ClampToEdge
+				case Prospero::SamplerClampMode::kClampHalfBorder:
+				case Prospero::SamplerClampMode::kClampBorder: return 5u; // ClampToBorderColor
+				default: return 0u;
+			}
+		};
+		MetalSamplerDesc desc {};
+		desc.min_filter     = to_vk_filter(min_filter) == vk::Filter::eNearest ? 0u : 1u;
+		desc.mag_filter     = to_vk_filter(mag_filter) == vk::Filter::eNearest ? 0u : 1u;
+		const auto mip_mode = static_cast<Prospero::SamplerMipFilter>(mip_filter);
+		desc.mip_filter     = mip_mode == Prospero::SamplerMipFilter::kNone
+		                          ? 0u
+		                          : (mip_mode == Prospero::SamplerMipFilter::kLinear ? 2u : 1u);
+		desc.address_u      = to_mtl_addr(r.ClampX());
+		desc.address_v      = to_mtl_addr(r.ClampY());
+		desc.address_w      = to_mtl_addr(r.ClampZ());
+		desc.max_anisotropy = static_cast<uint32_t>(aniso ? aniso_ratio : 1.0f);
+		desc.compare_enable = r.DepthCompareFunc() != 0;
+		desc.compare_func   = MetalCompareFuncFromVk(static_cast<vk::CompareOp>(r.DepthCompareFunc()));
+		switch (static_cast<Prospero::SamplerBorderColor>(r.BorderColorType())) {
+			case Prospero::SamplerBorderColor::kOpaqueBlack: desc.border_color = 1u; break;
+			case Prospero::SamplerBorderColor::kOpaqueWhite: desc.border_color = 2u; break;
+			default: desc.border_color = 0u; break;
+		}
+		desc.lod_clamp = true;
+		desc.min_lod   = min_lod;
+		desc.max_lod   = max_lod;
+		if (r.ForceUnormCoords()) {
+			desc.address_u      = 0u;
+			desc.address_v      = 0u;
+			desc.address_w      = 0u;
+			desc.mip_filter     = 1u;
+			desc.min_lod        = 0.0f;
+			desc.max_lod        = 0.0f;
+			desc.max_anisotropy = 1u;
+			desc.compare_enable = false;
+		}
+		std::string err;
+		auto        mtl_sampler = MetalSampler::Create(m_graphics.metal_device, desc, &err);
+		EXIT_NOT_IMPLEMENTED(mtl_sampler == nullptr);
+		const vk::Sampler handle = AsVkSampler(mtl_sampler.get());
+		m_metal_samplers.emplace(key, std::move(mtl_sampler));
+		m_samplers.emplace(key, handle);
+		return handle;
+	}
+#endif
 
 	vk::Sampler vk_sampler = nullptr;
 	const auto  result     = m_graphics.device.createSampler(&sampler_info, nullptr, &vk_sampler);

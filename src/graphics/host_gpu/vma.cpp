@@ -20,12 +20,141 @@
 #include "common/emulatorConfig.h"
 #include "common/bandwidthController.h"
 #include "graphics/host_gpu/graphicContext.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalContext.h"
+#include "graphics/metal/metalHandles.h"
+#endif
 
 #include <algorithm>
+#include <bit>
 #include <cinttypes>
+#include <cstring>
 #include <vector>
 
 namespace Libs::Graphics {
+
+#if defined(__APPLE__)
+void GraphicContext::InitializeMetalContext(MetalBackend& backend) {
+	KYTY_PROFILER_FUNCTION();
+	use_metal      = true;
+	metal_backend  = &backend;
+	metal_device   = backend.DeviceHandle();
+	metal_queue    = backend.CommandQueueHandle();
+	EXIT_IF(metal_device == nullptr || metal_queue == nullptr);
+
+	const auto& caps = backend.Capabilities();
+	physical_device_properties = {};
+	physical_device_properties.apiVersion    = VULKAN_TARGET_API_VERSION;
+	physical_device_properties.vendorID      = 0x106Bu;
+	physical_device_properties.deviceID      = 0x0001u;
+	physical_device_properties.deviceType    = caps.has_unified_memory
+	                                               ? vk::PhysicalDeviceType::eIntegratedGpu
+	                                               : vk::PhysicalDeviceType::eDiscreteGpu;
+	std::strncpy(physical_device_properties.deviceName, caps.name.c_str(),
+	             sizeof(physical_device_properties.deviceName) - 1u);
+
+	auto& limits                          = physical_device_properties.limits;
+	limits.maxImageDimension1D            = 16384u;
+	limits.maxImageDimension2D            = 16384u;
+	limits.maxImageDimension3D            = 2048u;
+	limits.maxImageDimensionCube          = 16384u;
+	limits.maxImageArrayLayers            = 2048u;
+	limits.maxTexelBufferElements         = 128u * 1024u * 1024u;
+	limits.maxUniformBufferRange          = 64u * 1024u * 1024u;
+	limits.maxStorageBufferRange          = 1024u * 1024u * 1024u;
+	limits.maxPushConstantsSize           = 4096u;
+	limits.maxMemoryAllocationCount       = 1048576u;
+	limits.maxSamplerAllocationCount      = 65536u;
+	limits.maxComputeSharedMemorySize     = 32768u;
+	limits.maxComputeWorkGroupCount[0]    = 65535u;
+	limits.maxComputeWorkGroupCount[1]    = 65535u;
+	limits.maxComputeWorkGroupCount[2]    = 65535u;
+	limits.maxComputeWorkGroupInvocations = caps.max_threads_per_threadgroup;
+	limits.maxComputeWorkGroupSize[0]     = 1024u;
+	limits.maxComputeWorkGroupSize[1]     = 1024u;
+	limits.maxComputeWorkGroupSize[2]     = 1024u;
+	limits.maxViewportDimensions[0]       = 16384u;
+	limits.maxViewportDimensions[1]       = 16384u;
+	limits.maxFramebufferWidth            = 16384u;
+	limits.maxFramebufferHeight           = 16384u;
+	limits.maxFramebufferLayers           = 2048u;
+	limits.minUniformBufferOffsetAlignment = 16u;
+	limits.minStorageBufferOffsetAlignment = 16u;
+	limits.minTexelBufferOffsetAlignment   = 16u;
+	limits.maxSamplerLodBias              = 16.0f;
+	limits.maxSamplerAnisotropy           = 16.0f;
+	limits.nonCoherentAtomSize            = 1u;
+	limits.maxColorAttachments            = 8u;
+	vk::SampleCountFlags sample_counts {};
+	if ((caps.supported_sample_counts_mask & 1u) != 0u) sample_counts |= vk::SampleCountFlagBits::e1;
+	if ((caps.supported_sample_counts_mask & 2u) != 0u) sample_counts |= vk::SampleCountFlagBits::e2;
+	if ((caps.supported_sample_counts_mask & 4u) != 0u) sample_counts |= vk::SampleCountFlagBits::e4;
+	if ((caps.supported_sample_counts_mask & 8u) != 0u) sample_counts |= vk::SampleCountFlagBits::e8;
+	limits.framebufferColorSampleCounts         = sample_counts;
+	limits.framebufferDepthSampleCounts         = sample_counts;
+	limits.framebufferStencilSampleCounts       = sample_counts;
+	limits.framebufferNoAttachmentsSampleCounts = sample_counts;
+	limits.sampledImageColorSampleCounts        = sample_counts;
+	limits.sampledImageIntegerSampleCounts      = sample_counts;
+	limits.sampledImageDepthSampleCounts        = sample_counts;
+	limits.sampledImageStencilSampleCounts      = sample_counts;
+	limits.storageImageSampleCounts             = vk::SampleCountFlagBits::e1;
+
+	maintenance8_enabled                  = true;
+	sample_rate_shading_enabled           = true;
+	attachment_feedback_loop_enabled      = false;
+	provoking_vertex_last_enabled         = true;
+	image_view_min_lod_enabled            = false;
+	subgroup_size                         = 32u;
+	min_subgroup_size                     = 32u;
+	max_subgroup_size                     = 32u;
+	compute_subgroup_size_control_enabled = false;
+	shader_image_int64_atomics_enabled    = false;
+	mesh_shader_enabled                   = caps.supports_mesh_shaders;
+	mesh_shader_properties                = {};
+	if (mesh_shader_enabled) {
+		// Apple Silicon Metal 3 (Apple8+/M4) mesh shader hardware limits.
+		mesh_shader_properties.maxTaskWorkGroupTotalCount            = 0xFFFFFFFFu;
+		mesh_shader_properties.maxTaskWorkGroupCount.fill(65535u);
+		mesh_shader_properties.maxTaskWorkGroupInvocations           = caps.max_threads_per_threadgroup;
+		mesh_shader_properties.maxTaskWorkGroupSize.fill(1024u);
+		mesh_shader_properties.maxTaskPayloadSize                    = 16384u;
+		mesh_shader_properties.maxTaskSharedMemorySize               = 32768u;
+		mesh_shader_properties.maxTaskPayloadAndSharedMemorySize     = 32768u;
+		mesh_shader_properties.maxMeshWorkGroupTotalCount            = 0xFFFFFFFFu;
+		mesh_shader_properties.maxMeshWorkGroupCount.fill(65535u);
+		mesh_shader_properties.maxMeshWorkGroupInvocations           = caps.max_threads_per_threadgroup;
+		mesh_shader_properties.maxMeshWorkGroupSize.fill(1024u);
+		mesh_shader_properties.maxMeshSharedMemorySize               = 32768u;
+		mesh_shader_properties.maxMeshPayloadAndSharedMemorySize     = 32768u;
+		mesh_shader_properties.maxMeshOutputMemorySize               = 16384u;
+		mesh_shader_properties.maxMeshPayloadAndOutputMemorySize     = 16384u;
+		mesh_shader_properties.maxMeshOutputComponents               = 128u;
+		mesh_shader_properties.maxMeshOutputVertices                 = 256u;
+		mesh_shader_properties.maxMeshOutputPrimitives               = 512u;
+		mesh_shader_properties.maxMeshOutputLayers                   = 8u;
+		mesh_shader_properties.maxMeshMultiviewViewCount             = 1u;
+		mesh_shader_properties.meshOutputPerVertexGranularity        = 1u;
+		mesh_shader_properties.meshOutputPerPrimitiveGranularity     = 1u;
+		mesh_shader_properties.maxPreferredTaskWorkGroupInvocations  = 32u;
+		mesh_shader_properties.maxPreferredMeshWorkGroupInvocations  = 32u;
+		LOGF("Metal Mesh3: invocations=%u vertices=%u primitives=%u shared=%u\n",
+		     mesh_shader_properties.maxMeshWorkGroupInvocations,
+		     mesh_shader_properties.maxMeshOutputVertices,
+		     mesh_shader_properties.maxMeshOutputPrimitives,
+		     mesh_shader_properties.maxMeshSharedMemorySize);
+	}
+
+	Config::ApplyIgpuDefaults(caps.has_unified_memory || Config::ForceIgpuMode());
+	Config::BandwidthControllerInstance().Initialize(
+	    caps.has_unified_memory || Config::ForceIgpuMode(), Config::GetTextureLodBias());
+	if (caps.has_unified_memory && !Config::UmaStagingBypass()) {
+		Config::SetUmaStagingBypass(true);
+		LOGF("Metal: unified-memory (UMA) GPU '{}' detected — UMA staging-bypass flag set\n",
+		     caps.name);
+	}
+}
+#endif
 
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
@@ -103,6 +232,14 @@ void GraphicContext::DestroyAllocator() {
 }
 
 void GraphicContext::LogMemoryBudget() const {
+#if defined(__APPLE__)
+	if (use_metal && metal_backend != nullptr) {
+		LOGF("Metal memory: allocated=%" PRIu64 ", recommended_max=%" PRIu64 "\n",
+		     MetalGetCurrentAllocatedSize(metal_device),
+		     metal_backend->Capabilities().recommended_max_working_set_size);
+		return;
+	}
+#endif
 	if (allocator == nullptr || physical_device == nullptr) {
 		return;
 	}
@@ -166,6 +303,11 @@ void GraphicContext::LogDeviceFault() const {
 }
 
 uint64_t GraphicContext::GetDeviceMemoryUsage() const {
+#if defined(__APPLE__)
+	if (use_metal) {
+		return MetalGetCurrentAllocatedSize(metal_device);
+	}
+#endif
 	if (!CanReportMemoryUsage() || allocator == nullptr) {
 		return 0;
 	}
@@ -186,6 +328,14 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
 }
 
 uint64_t GraphicContext::GetTotalMemoryBudget() const {
+#if defined(__APPLE__)
+	if (use_metal && metal_backend != nullptr) {
+		// recommended_max_working_set_size is the total usable GPU working set (not headroom);
+		// keep the same ~1 GiB reserve as discrete heaps so callers compare usage against total.
+		const auto budget = metal_backend->Capabilities().recommended_max_working_set_size;
+		return budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+	}
+#endif
 	if (allocator == nullptr) {
 		return 0;
 	}
@@ -219,6 +369,80 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
                                  vk::Result* out_result) {
 	KYTY_PROFILER_FUNCTION();
+#if defined(__APPLE__)
+	if (use_metal) {
+		EXIT_IF(metal_device == nullptr || image.image != nullptr || image.metal_texture != nullptr);
+		const uint32_t mtl_format = MetalPixelFormatFromVk(image_info.format);
+		if (mtl_format == 0u) {
+			if (out_result != nullptr) {
+				*out_result = vk::Result::eErrorFormatNotSupported;
+			}
+			return false;
+		}
+		MetalTextureDesc desc {};
+		desc.pixel_format = mtl_format;
+		desc.texture_type = MetalTextureTypeFromImageType(
+		    image_info.imageType, image_info.arrayLayers,
+		    static_cast<uint32_t>(image_info.samples));
+		desc.width        = image_info.extent.width;
+		desc.height       = image_info.extent.height;
+		desc.depth        = image_info.extent.depth;
+		const uint32_t max_host_extent = image_info.imageType == vk::ImageType::e3D
+		                                     ? std::max({desc.width, desc.height, desc.depth})
+		                                     : std::max(desc.width, desc.height);
+		const uint32_t max_host_mips =
+		    std::max(1u, static_cast<uint32_t>(std::bit_width(max_host_extent)));
+		desc.mip_levels   = std::min(std::max(1u, image_info.mipLevels), max_host_mips);
+		desc.array_layers = image_info.imageType == vk::ImageType::e3D ? 1u
+		                                                               : image_info.arrayLayers;
+		desc.sample_count = static_cast<uint32_t>(image_info.samples);
+		vk::FormatProperties fmt_props {};
+		MetalQueryFormatProperties(metal_device, image_info.format, fmt_props);
+		const auto fmt_layout       = MetalGetFormatLayout(image_info.format);
+		const bool supports_storage = static_cast<bool>(
+		    fmt_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage);
+		desc.usage_shader_read =
+		    static_cast<bool>(image_info.usage & vk::ImageUsageFlagBits::eSampled);
+		desc.usage_shader_write =
+		    supports_storage &&
+		    static_cast<bool>(image_info.usage & vk::ImageUsageFlagBits::eStorage);
+		desc.usage_render_target = static_cast<bool>(
+		    image_info.usage & (vk::ImageUsageFlagBits::eColorAttachment |
+		                        vk::ImageUsageFlagBits::eDepthStencilAttachment));
+		desc.usage_pixel_format_view =
+		    static_cast<bool>(image_info.flags & vk::ImageCreateFlagBits::eMutableFormat) ||
+		    (fmt_layout.is_depth && fmt_layout.has_stencil);
+		// Keep textures Private on Metal: Depth/Stencil, MSAA, and RenderTargets require Private or
+		// perform far better on Apple Silicon GPUs, and all host transfers go through BlitEncoder.
+		desc.shared_storage = false;
+
+		std::string err;
+		image.metal_texture = MetalTexture::Create(metal_device, desc, &err);
+		if (image.metal_texture == nullptr) {
+			LOGF("Metal CreateImage failed: %s\n", err.c_str());
+			LogMemoryBudget();
+			if (out_result != nullptr) {
+				*out_result = vk::Result::eErrorOutOfDeviceMemory;
+			}
+			return false;
+		}
+		if (out_result != nullptr) {
+			*out_result = vk::Result::eSuccess;
+		}
+		image.image      = AsVkImage(image.metal_texture.get());
+		image.format     = image_info.format;
+		image.image_type = image_info.imageType;
+		image.extent     = image_info.extent;
+		image.layers     = image_info.arrayLayers;
+		image.mip_levels = desc.mip_levels;
+		image.samples    = static_cast<uint32_t>(image_info.samples);
+		image.usage      = image_info.usage;
+		image.flags      = image_info.flags;
+		image.state      = {.layout = image_info.initialLayout};
+		image.subresource_states.clear();
+		return true;
+	}
+#endif
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
 	VmaAllocationCreateInfo alloc_info {};
@@ -253,6 +477,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 
 void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
+#if defined(__APPLE__)
+	if (use_metal) {
+		EXIT_IF(image.metal_texture == nullptr && image.image == nullptr);
+		image.metal_texture.reset();
+		image.image      = nullptr;
+		image.allocation = nullptr;
+		return;
+	}
+#endif
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
 	vmaDestroyImage(allocator, image.image, image.allocation);

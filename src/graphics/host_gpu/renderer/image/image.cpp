@@ -11,6 +11,11 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "kernel/memory.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalHandles.h"
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -120,7 +125,9 @@ void WarnMissingFormatFeature(vk::Format format, const char* access) {
 	} else {
 		WarnMissingFormatFeature(info.pixel_format, "color attachment");
 	}
-	if (info.samples == 1) {
+	if (info.samples == 1 &&
+	    (!graphics.use_metal ||
+	     HasFormatFeature(properties, vk::FormatFeatureFlagBits::eStorageImage))) {
 		usage |= vk::ImageUsageFlagBits::eStorage;
 	}
 	return usage;
@@ -264,6 +271,11 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 		return;
 	}
 	m_scheduler.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return;
+	}
+#endif
 	vk::DependencyInfo dependency {};
 	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
 	dependency.pImageMemoryBarriers    = barriers.data();
@@ -274,6 +286,58 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
                    uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	m_scheduler.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto*      session = m_scheduler.Current().MetalSession();
+		auto*      src_buf = ToMetalBuffer(buffer);
+		const auto layout  = MetalGetFormatLayout(backing.format);
+		EXIT_IF(session == nullptr || src_buf == nullptr || backing.metal_texture == nullptr ||
+		        layout.bytes_per_block == 0);
+		static_cast<void>(GetBarriers(vk::ImageLayout::eTransferDstOptimal,
+		                              vk::AccessFlagBits2::eTransferWrite,
+		                              vk::PipelineStageFlagBits2::eCopy, {}));
+		for (const auto& copy: copies) {
+			if (copy.imageSubresource.mipLevel >= backing.mip_levels) {
+				continue;
+			}
+			uint32_t bytes_per_block = layout.bytes_per_block;
+			uint32_t blit_option     = 0;
+			if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eStencil &&
+			    layout.has_stencil) {
+				bytes_per_block = 1;
+				blit_option     = 2;
+			} else if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eDepth &&
+			           layout.has_stencil) {
+				bytes_per_block = 4;
+				blit_option     = 1;
+			}
+			const uint32_t row_texels =
+			    copy.bufferRowLength != 0 ? copy.bufferRowLength : copy.imageExtent.width;
+			const uint32_t image_rows =
+			    copy.bufferImageHeight != 0 ? copy.bufferImageHeight : copy.imageExtent.height;
+			const uint32_t row_blocks =
+			    (row_texels + layout.block_width - 1u) / layout.block_width;
+			const uint32_t height_blocks =
+			    (image_rows + layout.block_height - 1u) / layout.block_height;
+			const uint64_t bytes_per_row   = uint64_t {row_blocks} * bytes_per_block;
+			const uint64_t bytes_per_image = bytes_per_row * height_blocks;
+			const uint32_t layers = std::max(1u, copy.imageSubresource.layerCount);
+			for (uint32_t layer = 0; layer < layers; ++layer) {
+				session->CopyBufferToTextureRegion(
+				    src_buf->NativeHandle(), copy.bufferOffset + layer * bytes_per_image,
+				    bytes_per_row, bytes_per_image, backing.metal_texture->NativeHandle(),
+				    copy.imageSubresource.mipLevel, copy.imageSubresource.baseArrayLayer + layer,
+				    static_cast<uint32_t>(copy.imageOffset.x),
+				    static_cast<uint32_t>(copy.imageOffset.y),
+				    static_cast<uint32_t>(copy.imageOffset.z), copy.imageExtent.width,
+				    copy.imageExtent.height, copy.imageExtent.depth, blit_option);
+			}
+		}
+		Transit(vk::ImageLayout::eGeneral,
+		        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, nullptr);
+		return;
+	}
+#endif
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
 	buffer_barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
@@ -313,6 +377,56 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
                      uint64_t offset, uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	m_scheduler.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto*      session = m_scheduler.Current().MetalSession();
+		auto*      dst_buf = ToMetalBuffer(buffer);
+		const auto layout  = MetalGetFormatLayout(backing.format);
+		EXIT_IF(session == nullptr || dst_buf == nullptr || backing.metal_texture == nullptr ||
+		        layout.bytes_per_block == 0);
+		static_cast<void>(GetBarriers(vk::ImageLayout::eTransferSrcOptimal,
+		                              vk::AccessFlagBits2::eTransferRead,
+		                              vk::PipelineStageFlagBits2::eCopy, {}));
+		for (const auto& copy: copies) {
+			const uint32_t mip_level =
+			    std::min(copy.imageSubresource.mipLevel, std::max(1u, backing.mip_levels) - 1u);
+			uint32_t bytes_per_block = layout.bytes_per_block;
+			uint32_t blit_option     = 0;
+			if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eStencil &&
+			    layout.has_stencil) {
+				bytes_per_block = 1;
+				blit_option     = 2;
+			} else if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eDepth &&
+			           layout.has_stencil) {
+				bytes_per_block = 4;
+				blit_option     = 1;
+			}
+			const uint32_t row_texels =
+			    copy.bufferRowLength != 0 ? copy.bufferRowLength : copy.imageExtent.width;
+			const uint32_t image_rows =
+			    copy.bufferImageHeight != 0 ? copy.bufferImageHeight : copy.imageExtent.height;
+			const uint32_t row_blocks =
+			    (row_texels + layout.block_width - 1u) / layout.block_width;
+			const uint32_t height_blocks =
+			    (image_rows + layout.block_height - 1u) / layout.block_height;
+			const uint64_t bytes_per_row   = uint64_t {row_blocks} * bytes_per_block;
+			const uint64_t bytes_per_image = bytes_per_row * height_blocks;
+			const uint32_t layers = std::max(1u, copy.imageSubresource.layerCount);
+			for (uint32_t layer = 0; layer < layers; ++layer) {
+				session->CopyTextureToBufferRegion(
+				    backing.metal_texture->NativeHandle(), mip_level,
+				    copy.imageSubresource.baseArrayLayer + layer,
+				    static_cast<uint32_t>(copy.imageOffset.x),
+				    static_cast<uint32_t>(copy.imageOffset.y),
+				    static_cast<uint32_t>(copy.imageOffset.z), copy.imageExtent.width,
+				    copy.imageExtent.height, copy.imageExtent.depth, dst_buf->NativeHandle(),
+				    copy.bufferOffset + layer * bytes_per_image, bytes_per_row, bytes_per_image,
+				    blit_option);
+			}
+		}
+		return;
+	}
+#endif
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
 	buffer_barrier.srcAccessMask =
@@ -412,6 +526,54 @@ void Image::CopyImage(Image& source) {
 	if (copies.empty()) {
 		return;
 	}
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto* session = m_scheduler.Current().MetalSession();
+		EXIT_IF(session == nullptr || source.backing.metal_texture == nullptr ||
+		        backing.metal_texture == nullptr);
+		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+		               nullptr);
+		Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+		        nullptr);
+		void* const src_tex = source.backing.metal_texture->NativeHandle();
+		void* const dst_tex = backing.metal_texture->NativeHandle();
+		for (const auto& copy: copies) {
+			if (source.backing.image_type == vk::ImageType::e3D &&
+			    backing.image_type == vk::ImageType::e3D) {
+				session->CopyTextureRegion(
+				    src_tex, 0, copy.srcSubresource.mipLevel, 0, 0, 0, dst_tex, 0,
+				    copy.dstSubresource.mipLevel, 0, 0, 0, copy.extent.width, copy.extent.height,
+				    copy.extent.depth);
+			} else if (source.backing.image_type == backing.image_type) {
+				for (uint32_t layer = 0; layer < copy.srcSubresource.layerCount; ++layer) {
+					session->CopyTextureRegion(
+					    src_tex, copy.srcSubresource.baseArrayLayer + layer,
+					    copy.srcSubresource.mipLevel, 0, 0, 0, dst_tex,
+					    copy.dstSubresource.baseArrayLayer + layer, copy.dstSubresource.mipLevel, 0,
+					    0, 0, copy.extent.width, copy.extent.height, 1);
+				}
+			} else if (source.backing.image_type == vk::ImageType::e2D) {
+				for (uint32_t z = 0; z < copy.extent.depth; ++z) {
+					session->CopyTextureRegion(
+					    src_tex, copy.srcSubresource.baseArrayLayer + z,
+					    copy.srcSubresource.mipLevel, 0, 0, 0, dst_tex, 0,
+					    copy.dstSubresource.mipLevel, 0, 0, z, copy.extent.width,
+					    copy.extent.height, 1);
+				}
+			} else {
+				for (uint32_t z = 0; z < copy.extent.depth; ++z) {
+					session->CopyTextureRegion(
+					    src_tex, 0, copy.srcSubresource.mipLevel, 0, 0, z, dst_tex,
+					    copy.dstSubresource.baseArrayLayer + z, copy.dstSubresource.mipLevel, 0, 0,
+					    0, copy.extent.width, copy.extent.height, 1);
+				}
+			}
+		}
+		Transit(vk::ImageLayout::eGeneral,
+		        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, nullptr);
+		return;
+	}
+#endif
 	auto command = m_scheduler.Current().Handle();
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
@@ -454,6 +616,35 @@ void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
 	const vk::Extent3D resolve_extent {info.extent.width, info.extent.height, 1};
 
 	m_scheduler.EndRendering();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto* session = m_scheduler.Current().MetalSession();
+		EXIT_IF(session == nullptr || source.backing.metal_texture == nullptr ||
+		        backing.metal_texture == nullptr);
+		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
+		               resolved_source_range, nullptr);
+		Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
+		        resolved_destination_range, nullptr);
+		if (copy) {
+			for (uint32_t layer = 0; layer < layers; ++layer) {
+				session->CopyTextureRegion(
+				    source.backing.metal_texture->NativeHandle(),
+				    resolved_source_range.base_layer + layer, resolved_source_range.base_level, 0, 0,
+				    0, backing.metal_texture->NativeHandle(),
+				    resolved_destination_range.base_layer + layer,
+				    resolved_destination_range.base_level, 0, 0, 0, resolve_extent.width,
+				    resolve_extent.height, 1);
+			}
+		} else {
+			session->ResolveTexture2D(
+			    source.backing.metal_texture->NativeHandle(), resolved_source_range.base_layer,
+			    resolved_source_range.base_level, backing.metal_texture->NativeHandle(),
+			    resolved_destination_range.base_layer, resolved_destination_range.base_level,
+			    resolve_extent.width, resolve_extent.height, layers);
+		}
+		return;
+	}
+#endif
 	auto command = m_scheduler.Current().Handle();
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 	               resolved_source_range, command);
@@ -505,10 +696,92 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 	                                       : info.bytes_per_block;
 	const uint32_t source_block      = source.info.IsBlock() ? 4u : 1u;
 	const uint32_t destination_block = info.IsBlock() ? 4u : 1u;
-	EXIT_IF(levels == 0 || source_bytes == 0 || source_bytes != destination_bytes ||
-	        source_block != destination_block);
+	EXIT_IF(levels == 0 || source_bytes == 0 || source_bytes != destination_bytes);
 	const auto source_transform = source.info.GetColorTransform();
 	const auto target_transform = info.GetColorTransform();
+
+	const auto copy_with_chunks = [&](auto&& emit_chunk) {
+		for (uint32_t level = 0; level < levels; level++) {
+			const auto source_width       = std::max(source.backing.extent.width >> level, 1u);
+			const auto source_height      = std::max(source.backing.extent.height >> level, 1u);
+			const auto destination_width  = std::max(backing.extent.width >> level, 1u);
+			const auto destination_height = std::max(backing.extent.height >> level, 1u);
+			const auto source_depth       = source.backing.image_type == vk::ImageType::e3D
+			                                    ? std::max(source.backing.extent.depth >> level, 1u)
+			                                    : source.backing.layers;
+			const auto destination_depth  = backing.image_type == vk::ImageType::e3D
+			                                    ? std::max(backing.extent.depth >> level, 1u)
+			                                    : backing.layers;
+			const auto slices             = std::min(source_depth, destination_depth);
+			const auto block_cols         = (source_width + source_block - 1) / source_block;
+			const auto block_rows         = (source_height + source_block - 1) / source_block;
+			const auto dst_block_cols = (destination_width + destination_block - 1) / destination_block;
+			const auto dst_block_rows = (destination_height + destination_block - 1) / destination_block;
+			EXIT_IF(block_cols != dst_block_cols || block_rows != dst_block_rows);
+			const auto row_size      = static_cast<uint64_t>(block_cols) * source_bytes;
+			const auto rows_per_copy = CopyRows(row_size, block_rows, buffer.Size());
+			EXIT_IF(slices == 0 || rows_per_copy == 0);
+			for (uint32_t slice = 0; slice < slices; slice++) {
+				for (uint32_t block_row = 0; block_row < block_rows; block_row += rows_per_copy) {
+					const auto copy_rows       = std::min(rows_per_copy, block_rows - block_row);
+					const auto src_y           = block_row * source_block;
+					const auto src_copy_height = std::min(copy_rows * source_block, source_height - src_y);
+					const auto dst_y           = block_row * destination_block;
+					const auto dst_copy_height =
+					    std::min(copy_rows * destination_block, destination_height - dst_y);
+					const auto copy_size       = row_size * copy_rows;
+					emit_chunk(level, slice, source_width, destination_width, src_y, src_copy_height,
+					           dst_y, dst_copy_height, row_size, copy_size);
+				}
+			}
+		}
+	};
+
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto* session     = m_scheduler.Current().MetalSession();
+		auto* staging_buf = ToMetalBuffer(buffer.Handle());
+		EXIT_IF(session == nullptr || staging_buf == nullptr ||
+		        source.backing.metal_texture == nullptr || backing.metal_texture == nullptr);
+		const auto     src_layout  = MetalGetFormatLayout(source.backing.format);
+		const auto     dst_layout  = MetalGetFormatLayout(backing.format);
+		const uint32_t src_blit_op = (src_layout.has_stencil && src_layout.is_depth) ? 1u : 0u;
+		const uint32_t dst_blit_op = (dst_layout.has_stencil && dst_layout.is_depth) ? 1u : 0u;
+		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+		               nullptr);
+		Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+		        nullptr);
+		copy_with_chunks([&](uint32_t level, uint32_t slice, uint32_t source_width,
+		                     uint32_t destination_width, uint32_t src_y, uint32_t src_copy_height,
+		                     uint32_t dst_y, uint32_t dst_copy_height, uint64_t row_size,
+		                     uint64_t copy_size) {
+			session->CopyTextureToBufferRegion(
+			    source.backing.metal_texture->NativeHandle(), level,
+			    source.backing.image_type == vk::ImageType::e3D ? 0u : slice, 0, src_y,
+			    source.backing.image_type == vk::ImageType::e3D ? slice : 0u, source_width,
+			    src_copy_height, 1, staging_buf->NativeHandle(), 0, row_size, copy_size,
+			    src_blit_op);
+			if (source_transform != target_transform) {
+				const TileManager::Result bytes {buffer.Handle(), 0, copy_size};
+				if (source_transform != ColorTransform::None) {
+					tiler.TransformColor(bytes, bytes, source_transform, false);
+				}
+				if (target_transform != ColorTransform::None) {
+					tiler.TransformColor(bytes, bytes, target_transform, true);
+				}
+			}
+			session->CopyBufferToTextureRegion(
+			    staging_buf->NativeHandle(), 0, row_size, copy_size,
+			    backing.metal_texture->NativeHandle(), level,
+			    backing.image_type == vk::ImageType::e3D ? 0u : slice, 0, dst_y,
+			    backing.image_type == vk::ImageType::e3D ? slice : 0u, destination_width,
+			    dst_copy_height, 1, dst_blit_op);
+		});
+		Transit(vk::ImageLayout::eGeneral,
+		        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, nullptr);
+		return;
+	}
+#endif
 
 	vk::BufferMemoryBarrier2 barrier {};
 	barrier.srcStageMask        = vk::PipelineStageFlagBits2::eTransfer;
@@ -527,67 +800,49 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
-	for (uint32_t level = 0; level < levels; level++) {
-		const auto width             = std::max(source.backing.extent.width >> level, 1u);
-		const auto height            = std::max(source.backing.extent.height >> level, 1u);
-		const auto source_depth      = source.backing.image_type == vk::ImageType::e3D
-		                                   ? std::max(source.backing.extent.depth >> level, 1u)
-		                                   : source.backing.layers;
-		const auto destination_depth = backing.image_type == vk::ImageType::e3D
-		                                   ? std::max(backing.extent.depth >> level, 1u)
-		                                   : backing.layers;
-		const auto slices            = std::min(source_depth, destination_depth);
-		const auto block_rows        = (height + source_block - 1) / source_block;
-		const auto row_size =
-		    static_cast<uint64_t>((width + source_block - 1) / source_block) * source_bytes;
-		const auto rows_per_copy = CopyRows(row_size, block_rows, buffer.Size());
-		EXIT_IF(slices == 0 || rows_per_copy == 0);
-		for (uint32_t slice = 0; slice < slices; slice++) {
-			for (uint32_t block_row = 0; block_row < block_rows; block_row += rows_per_copy) {
-				const auto          copy_rows   = std::min(rows_per_copy, block_rows - block_row);
-				const auto          y           = block_row * source_block;
-				const auto          copy_height = std::min(copy_rows * source_block, height - y);
-				const auto          copy_size   = row_size * copy_rows;
-				vk::BufferImageCopy source_copy {};
-				source_copy.imageSubresource = {
-				    source_aspect, level,
-				    source.backing.image_type == vk::ImageType::e3D ? 0u : slice, 1};
-				source_copy.imageOffset           = {0, static_cast<int32_t>(y),
-				                                     source.backing.image_type == vk::ImageType::e3D
-				                                         ? static_cast<int32_t>(slice)
-				                                         : 0};
-				source_copy.imageExtent           = {width, copy_height, 1};
-				auto destination_copy             = source_copy;
-				destination_copy.imageSubresource = {
-				    destination_aspect, level,
-				    backing.image_type == vk::ImageType::e3D ? 0u : slice, 1};
-				destination_copy.imageOffset.z =
-				    backing.image_type == vk::ImageType::e3D ? static_cast<int32_t>(slice) : 0;
-				barrier.size          = copy_size;
-				barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
-				barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
-				command.pipelineBarrier2(dependency);
-				command.copyImageToBuffer(source.backing.image,
-				                          vk::ImageLayout::eTransferSrcOptimal, buffer.Handle(),
-				                          source_copy);
-				if (source_transform != target_transform) {
-					const TileManager::Result bytes {buffer.Handle(), 0, copy_size};
-					if (source_transform != ColorTransform::None) {
-						tiler.TransformColor(bytes, bytes, source_transform, false);
-					}
-					if (target_transform != ColorTransform::None) {
-						tiler.TransformColor(bytes, bytes, target_transform, true);
-					}
-				} else {
-					barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-					barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
-					command.pipelineBarrier2(dependency);
-				}
-				command.copyBufferToImage(buffer.Handle(), backing.image,
-				                          vk::ImageLayout::eTransferDstOptimal, destination_copy);
+	copy_with_chunks([&](uint32_t level, uint32_t slice, uint32_t source_width,
+	                     uint32_t destination_width, uint32_t src_y, uint32_t src_copy_height,
+	                     uint32_t dst_y, uint32_t dst_copy_height, uint64_t, uint64_t copy_size) {
+		vk::BufferImageCopy source_copy {};
+		source_copy.imageSubresource = {
+		    source_aspect, level,
+		    source.backing.image_type == vk::ImageType::e3D ? 0u : slice, 1};
+		source_copy.imageOffset = {0, static_cast<int32_t>(src_y),
+		                           source.backing.image_type == vk::ImageType::e3D
+		                               ? static_cast<int32_t>(slice)
+		                               : 0};
+		source_copy.imageExtent = {source_width, src_copy_height, 1};
+		vk::BufferImageCopy destination_copy {};
+		destination_copy.imageSubresource = {
+		    destination_aspect, level,
+		    backing.image_type == vk::ImageType::e3D ? 0u : slice, 1};
+		destination_copy.imageOffset = {0, static_cast<int32_t>(dst_y),
+		                                backing.image_type == vk::ImageType::e3D
+		                                    ? static_cast<int32_t>(slice)
+		                                    : 0};
+		destination_copy.imageExtent = {destination_width, dst_copy_height, 1};
+		barrier.size                 = copy_size;
+		barrier.srcAccessMask        = vk::AccessFlagBits2::eTransferRead;
+		barrier.dstAccessMask        = vk::AccessFlagBits2::eTransferWrite;
+		command.pipelineBarrier2(dependency);
+		command.copyImageToBuffer(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
+		                          buffer.Handle(), source_copy);
+		if (source_transform != target_transform) {
+			const TileManager::Result bytes {buffer.Handle(), 0, copy_size};
+			if (source_transform != ColorTransform::None) {
+				tiler.TransformColor(bytes, bytes, source_transform, false);
 			}
+			if (target_transform != ColorTransform::None) {
+				tiler.TransformColor(bytes, bytes, target_transform, true);
+			}
+		} else {
+			barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+			barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+			command.pipelineBarrier2(dependency);
 		}
-	}
+		command.copyBufferToImage(buffer.Handle(), backing.image,
+		                          vk::ImageLayout::eTransferDstOptimal, destination_copy);
+	});
 	Transit(vk::ImageLayout::eGeneral,
 	        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, command);
 }
@@ -615,6 +870,46 @@ void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 		copy.dstSubresource = {aspect, mip, layer, destination_layers};
 		copy.extent         = {width, height, depth};
 	}
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		if (copy_count == 0) {
+			return;
+		}
+		auto* session = m_scheduler.Current().MetalSession();
+		EXIT_IF(session == nullptr || source.backing.metal_texture == nullptr ||
+		        backing.metal_texture == nullptr);
+		Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+		        nullptr);
+		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+		               nullptr);
+		void* const src_tex = source.backing.metal_texture->NativeHandle();
+		void* const dst_tex = backing.metal_texture->NativeHandle();
+		if (source.backing.image_type == vk::ImageType::e3D &&
+		    backing.image_type == vk::ImageType::e3D) {
+			session->CopyTextureRegion(src_tex, 0, 0, 0, 0, 0, dst_tex, 0, mip, 0, 0, 0, width,
+			                           height, depth);
+		} else if (source.backing.image_type == backing.image_type) {
+			const uint32_t copy_layers = std::min(source_layers, destination_layers);
+			for (uint32_t l = 0; l < copy_layers; ++l) {
+				session->CopyTextureRegion(src_tex, l, 0, 0, 0, 0, dst_tex, layer + l, mip, 0, 0, 0,
+				                           width, height, 1);
+			}
+		} else if (source.backing.image_type == vk::ImageType::e2D) {
+			for (uint32_t z = 0; z < depth; ++z) {
+				session->CopyTextureRegion(src_tex, z, 0, 0, 0, 0, dst_tex, 0, mip, 0, 0, z, width,
+				                           height, 1);
+			}
+		} else {
+			for (uint32_t z = 0; z < depth; ++z) {
+				session->CopyTextureRegion(src_tex, 0, 0, 0, 0, z, dst_tex, layer + z, mip, 0, 0, 0,
+				                           width, height, 1);
+			}
+		}
+		Transit(vk::ImageLayout::eGeneral,
+		        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, nullptr);
+		return;
+	}
+#endif
 	auto command = m_scheduler.Current().Handle();
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
@@ -813,6 +1108,15 @@ uint64_t Image::HashGuestEdges() const {
 
 Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		views.clear();
+		if (backing.image != nullptr) {
+			m_graphics.DeleteImage(backing);
+		}
+		return;
+	}
+#endif
 	for (const auto& cached: views) {
 		if (cached.view != nullptr) {
 			m_graphics.device.destroyImageView(cached.view, nullptr);

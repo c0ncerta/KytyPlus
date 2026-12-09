@@ -8,8 +8,19 @@ internal static class ImageServer
     // Response: i32 byte length + bytes, or -1 on failure. Little-endian.
     public static int Serve(string path)
     {
+        if (Path.GetExtension(path).Equals(".pkg", StringComparison.OrdinalIgnoreCase))
+        {
+            // stdout carries the binary protocol; NAPS diagnostics go to stderr.
+            Console.SetOut(Console.Error);
+            using var pkg = new NapsExtractor(path, plaintextOnly: true);
+            pkg.Probe();
+            return ServeFiles(pkg.MountedFiles());
+        }
         using var image = new FileGameImage(path);
-        var files = ImageExtraction.Tree(image);
+        return ServeFiles(ImageExtraction.Tree(image));
+    }
+    static int ServeFiles(List<GameImageEntry> files)
+    {
         if (files.Count == 0 || files.Count > 1000000 || !files.Any(e => e.Path == "eboot.bin"))
             throw new InvalidDataException("Game image lacks eboot.bin or has an invalid file count");
         var unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

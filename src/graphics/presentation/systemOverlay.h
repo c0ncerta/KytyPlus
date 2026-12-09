@@ -16,6 +16,9 @@ struct SDL_Window;
 namespace Libs::Graphics {
 
 struct GraphicContext;
+#if defined(__APPLE__)
+class MetalCommandSession;
+#endif
 
 struct SystemOverlayVisualState {
 	bool     active;
@@ -37,8 +40,13 @@ public:
 	~SystemOverlay();
 	KYTY_CLASS_NO_COPY(SystemOverlay);
 
-	[[nodiscard]] bool PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_t image_count);
+	[[nodiscard]] bool PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_t image_count,
+	                                void* metal_target_texture = nullptr);
 	void               Record(vk::CommandBuffer command, vk::ImageView target);
+#if defined(__APPLE__)
+	void               RecordMetal(MetalCommandSession& session, void* target_texture,
+	                               uint32_t width, uint32_t height);
+#endif
 	void               ReleaseVulkan();
 
 private:

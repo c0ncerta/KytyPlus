@@ -456,9 +456,31 @@ void CompileSrtWalker(ResourcePlan& program) {
 	code.cmp(code.r8, user_data_count);
 	code.jb(failed, Xbyak::CodeGenerator::T_NEAR);
 	code.mov(code.r9, AddressMask & ~uint64_t {3});
+	const auto emit_read_store = [&](const SrtRead* read) {
+		const auto index = read->value.ResolveInstruction()->EvaluationIndex(program.evaluation_value_count);
+		using Entry = ResourcePlan::EvaluationContext::Entry;
+		const auto slot = code.rdx + index * sizeof(Entry);
+		code.mov(code.dword[code.rsi + read->flat_offset * sizeof(uint32_t)], code.r10d);
+		code.mov(code.qword[slot + offsetof(Entry, value)], code.r10);
+		code.mov(code.qword[slot + offsetof(Entry, generation)], code.rcx);
+	};
+	const auto zero_subtree = [&](auto&& self, const Reads& reads) -> void {
+		code.xor_(code.r10d, code.r10d);
+		for (const auto& [offset, read]: reads) {
+			(void)offset;
+			emit_read_store(read);
+		}
+		for (const auto& [offset, read]: reads) {
+			(void)offset;
+			const auto child = pointer_uses.find(read->value.ResolveInstruction());
+			if (child == pointer_uses.end()) continue;
+			self(self, child->second);
+		}
+	};
 	// Follow shadPS4's VisitPointer: copy one table level in offset order, then
 	// descend through its child pointers. Seed the descriptor evaluator's memo.
 	const auto visit = [&](auto&& self, int32_t pointer_offset, const Reads& reads) -> void {
+		Xbyak::Label null_table, done;
 		code.push(code.rdi);
 		code.mov(code.rdi, code.qword[code.rdi + pointer_offset]);
 		code.and_(code.rdi, code.r9);
@@ -474,20 +496,26 @@ void CompileSrtWalker(ResourcePlan& program) {
 			code.cmp(code.rdi, code.r10);
 			code.ja(failed, Xbyak::CodeGenerator::T_NEAR);
 		}
+		// Unbound SRT slots leave a null (or null-page) descriptor table pointer.
+		// Match SrtReadCapture::ReadOrdinary by filling null-page tables (and their
+		// dependent child reads) with zero instead of dereferencing page zero.
+		const uint64_t null_limit = first < 0 ? 0x1000ull - static_cast<int64_t>(first) : 0x1000ull;
+		code.mov(code.r10, null_limit);
+		code.cmp(code.rdi, code.r10);
+		code.jb(null_table, Xbyak::CodeGenerator::T_NEAR);
 		for (const auto& [offset, read]: reads) {
-			const auto index = read->value.ResolveInstruction()->EvaluationIndex(program.evaluation_value_count);
-			using Entry = ResourcePlan::EvaluationContext::Entry;
-			const auto slot = code.rdx + index * sizeof(Entry);
 			code.mov(code.r10d, code.dword[code.rdi + offset]);
-			code.mov(code.dword[code.rsi + read->flat_offset * sizeof(uint32_t)], code.r10d);
-			code.mov(code.qword[slot + offsetof(Entry, value)], code.r10);
-			code.mov(code.qword[slot + offsetof(Entry, generation)], code.rcx);
+			emit_read_store(read);
 		}
 		for (const auto& [offset, read]: reads) {
 			const auto child = pointer_uses.find(read->value.ResolveInstruction());
 			if (child == pointer_uses.end()) continue;
 			self(self, offset, child->second);
 		}
+		code.jmp(done, Xbyak::CodeGenerator::T_NEAR);
+		code.L(null_table);
+		zero_subtree(zero_subtree, reads);
+		code.L(done);
 		code.pop(code.rdi);
 	};
 	for (const auto& [reg, reads]: roots) {
@@ -749,7 +777,11 @@ bool SrtWalker::EvaluateRawRead(const Inst& inst, uint64_t& result) {
 		}
 	} else {
 		if (vector) return false;
-		std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
+		if ((base & ~uint64_t {3}) < 0x1000 || address < 0x1000) {
+			word = 0u;
+		} else {
+			std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
+		}
 	}
 	result = word;
 	return true;

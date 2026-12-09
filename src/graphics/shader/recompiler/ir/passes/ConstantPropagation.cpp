@@ -37,9 +37,23 @@ public:
 		bool queued = false;
 	};
 
+	static bool IsMaskProjectionCandidate(const Inst& inst) {
+		if (inst.GetOpcode() != ValueOpcode::INotEqual32 || !IsImmediate(Arg(inst, 1), Type::U32) ||
+		    Arg(inst, 1).U32() != 0u) {
+			return false;
+		}
+		const auto* bit = Arg(inst, 0).TryInstruction();
+		return bit != nullptr && bit->GetOpcode() == ValueOpcode::BitwiseAnd32 &&
+		       IsImmediate(Arg(*bit, 1), Type::U32) && Arg(*bit, 1).U32() == 1u;
+	}
+
 	void Register(Block::iterator instruction) {
-		locations.emplace(&*instruction, Location {instruction});
-		Queue(&*instruction);
+		auto* const inst = &*instruction;
+		locations.emplace(inst, Location {instruction});
+		if (IsMaskProjectionCandidate(*inst)) {
+			mask_roots.push_back(inst);
+		}
+		Queue(inst);
 	}
 
 	void Queue(Inst* inst) {
@@ -53,16 +67,49 @@ public:
 	void QueueUsers(const std::vector<Use>& users) {
 		++generation;
 		affected.clear();
-		for (const auto& use: users) affected.push_back(use.user);
-		// Pattern folds inspect nested operands even when intermediate operations
-		// stay dynamic. Visit consumers once per change, including cyclic Phi edges.
+		for (const auto& use: users) affected.push_back({use.user, 1u});
+		bool touch_mask = false;
+		// Pattern folds inspect nested operands up to depth 3 (or through active SelectU32
+		// true arms for ResolveActiveU32). Bound traversal to avoid quadratic whole-graph
+		// walks through wide Select cascades and cyclic Phis.
 		for (size_t i = 0; i < affected.size(); ++i) {
-			auto* inst = affected[i];
-			const auto found = locations.find(inst);
+			auto* const inst = affected[i].inst;
+			const auto  depth = affected[i].depth;
+			const auto  found = locations.find(inst);
 			if (found == locations.end() || found->second.visited == generation) continue;
 			found->second.visited = generation;
 			Queue(inst);
-			for (const auto& use: inst->Uses()) affected.push_back(use.user);
+			const auto opcode = inst->GetOpcode();
+			if (opcode == ValueOpcode::Phi || opcode == ValueOpcode::SelectU32 ||
+			    opcode == ValueOpcode::BitwiseAnd32 || opcode == ValueOpcode::BitwiseOr32 ||
+			    opcode == ValueOpcode::BitwiseNot32 || opcode == ValueOpcode::CompositeExtractU32x4) {
+				touch_mask = true;
+			}
+			if (opcode == ValueOpcode::Phi) continue;
+			const bool deep_active =
+			    opcode == ValueOpcode::SelectU32 || opcode == ValueOpcode::IEqual32 ||
+			    opcode == ValueOpcode::INotEqual32 || opcode == ValueOpcode::LogicalNot;
+			if (depth >= 3u && !deep_active) continue;
+			const uint32_t next_depth = depth + 1u;
+			if (next_depth > 37u) continue;
+			for (const auto& use: inst->Uses()) {
+				const auto user_op = use.user->GetOpcode();
+				if (depth >= 3u) {
+					const bool allowed =
+					    (opcode == ValueOpcode::SelectU32 &&
+					     ((user_op == ValueOpcode::SelectU32 && use.operand == 1u) ||
+					      user_op == ValueOpcode::StoreBufferU32 ||
+					      user_op == ValueOpcode::IEqual32 || user_op == ValueOpcode::INotEqual32)) ||
+					    ((opcode == ValueOpcode::IEqual32 || opcode == ValueOpcode::INotEqual32) &&
+					     (user_op == ValueOpcode::LogicalNot || user_op == ValueOpcode::LogicalAnd)) ||
+					    (opcode == ValueOpcode::LogicalNot && user_op == ValueOpcode::LogicalAnd);
+					if (!allowed) continue;
+				}
+				affected.push_back({use.user, next_depth});
+			}
+		}
+		if (touch_mask && !mask_roots.empty()) {
+			for (auto* root: mask_roots) Queue(root);
 		}
 	}
 
@@ -75,10 +122,15 @@ public:
 
 	std::unordered_map<Inst*, Location> locations;
 	std::vector<Inst*> pending;
+	std::vector<Inst*> mask_roots;
 	std::unordered_set<Inst*> lowered_ancillary;
 
 private:
-	std::vector<Inst*> affected;
+	struct PendingUser {
+		Inst*    inst  = nullptr;
+		uint32_t depth = 0;
+	};
+	std::vector<PendingUser> affected;
 	uint64_t generation = 0;
 };
 

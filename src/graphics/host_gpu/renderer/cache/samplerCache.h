@@ -7,9 +7,13 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/shaderBindings.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <unordered_map>
 
 namespace Libs::Graphics {
@@ -44,6 +48,9 @@ private:
 	GraphicContext&                                             m_graphics;
 	Common::Mutex                                               m_mutex;
 	std::unordered_map<SamplerKey, vk::Sampler, SamplerKeyHash> m_samplers;
+#if defined(__APPLE__)
+	std::unordered_map<SamplerKey, std::unique_ptr<MetalSampler>, SamplerKeyHash> m_metal_samplers;
+#endif
 };
 
 } // namespace Libs::Graphics

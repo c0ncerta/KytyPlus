@@ -3,6 +3,10 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalHandles.h"
+#endif
 
 namespace Libs::Graphics {
 
@@ -352,9 +356,11 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	const bool slice_view =
 	    image.image_type == vk::ImageType::e3D && (normalized.type == vk::ImageViewType::e2D ||
 	                                               normalized.type == vk::ImageViewType::e2DArray);
+	const uint32_t valid_levels =
+	    m_graphics.use_metal ? std::max(image.mip_levels, info.resources.levels) : image.mip_levels;
 	const bool levels_valid = normalized.level_count != 0 &&
-	                          normalized.base_level < image.mip_levels &&
-	                          normalized.level_count <= image.mip_levels - normalized.base_level;
+	                          normalized.base_level < valid_levels &&
+	                          normalized.level_count <= valid_levels - normalized.base_level;
 	const auto view_layers  = slice_view && levels_valid
 	                              ? std::max(image.extent.depth >> normalized.base_level, 1u)
 	                              : image.layers;
@@ -375,6 +381,42 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		     static_cast<vk::ImageUsageFlags::MaskType>(normalized.usage), image.mip_levels,
 		     image.layers);
 	}
+
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		EXIT_IF(image.metal_texture == nullptr);
+		const bool base_block = MetalGetFormatLayout(image.format).block_width > 1u;
+		const bool view_block = MetalGetFormatLayout(normalized.format).block_width > 1u;
+		if (base_block != view_block) {
+			EXIT("Metal cannot create cross-block texture view: image_format=%d view_format=%d\n",
+			     static_cast<int>(image.format), static_cast<int>(normalized.format));
+		}
+		const uint32_t mtl_fmt = MetalPixelFormatFromVk(normalized.format, normalized.aspect);
+		EXIT_IF(mtl_fmt == 0u);
+		const uint32_t mtl_type = MetalTextureTypeFromViewType(normalized.type, image.samples);
+		const auto     swizzle  = MetalSwizzleFromVk(normalized.mapping);
+		const uint32_t view_base_mip =
+		    std::min(normalized.base_level, std::max(1u, image.mip_levels) - 1u);
+		const uint32_t view_mip_count =
+		    std::min(normalized.level_count, image.mip_levels - view_base_mip);
+		std::string    err;
+		auto           mtl_view = MetalTexture::CreateViewWithSwizzle(
+            image.metal_texture->NativeHandle(), mtl_fmt, mtl_type, view_base_mip, view_mip_count,
+            normalized.base_layer, normalized.layer_count, swizzle.data(), &err);
+		if (mtl_view == nullptr) {
+			EXIT("failed to create Metal image view: %s (image_format=%d view_format=%d type=%d "
+			     "aspect=0x%x mip=%u+%u layer=%u+%u)\n",
+			     err.c_str(), static_cast<int>(image.format), static_cast<int>(normalized.format),
+			     static_cast<int>(normalized.type),
+			     static_cast<vk::ImageAspectFlags::MaskType>(normalized.aspect),
+			     normalized.base_level, normalized.level_count, normalized.base_layer,
+			     normalized.layer_count);
+		}
+		const vk::ImageView view = AsVkImageView(mtl_view.get());
+		views.push_back(CachedImageView {normalized, view, std::move(mtl_view)});
+		return view;
+	}
+#endif
 
 	vk::ImageViewUsageCreateInfo usage {};
 	usage.usage = is_storage ? vk::ImageUsageFlagBits::eStorage

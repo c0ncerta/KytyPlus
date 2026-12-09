@@ -18,45 +18,9 @@ using ShaderRecompiler::Spirv::Builder;
 
 constexpr uint32_t SpirvVersion15 = 0x00010500u;
 
-struct Parameter {
-	uint32_t input_location  = 0;
-	uint32_t output_location = 0;
-	bool     flat            = false;
-};
-
-std::vector<Parameter> GetParameters(const ShaderVertexInputInfo& vertex_info,
-                                     const ShaderPixelInputInfo*  pixel_info) {
-	if (pixel_info == nullptr) {
-		return {};
-	}
-	EXIT_IF(pixel_info->input_num > ShaderVertexInputInfo::RES_MAX);
-	EXIT_IF(pixel_info->stage.program == nullptr);
-
-	std::vector<uint32_t> active_inputs;
-	for (const auto& input: pixel_info->stage.program->info.inputs) {
-		if (input.kind == ShaderRecompiler::IR::StageInputKind::Parameter) {
-			active_inputs.push_back(input.location);
-		}
-	}
-
-	std::vector<Parameter> parameters;
-	std::array<bool, 32> output_locations {};
-	for (const auto input: active_inputs) {
-		const auto input_location = ShaderPixelParameterMappedLocation(*pixel_info, input);
-		const auto output_location = ShaderPixelParameterLocation(*pixel_info, active_inputs, input);
-		if ((vertex_info.stage.program->param_export_mask & (1u << input_location)) != 0 &&
-		    !output_locations[output_location]) {
-			parameters.push_back({input_location, output_location,
-			                      ShaderPixelParameterIsFlat(*pixel_info, input)});
-			output_locations[output_location] = true;
-		}
-	}
-	return parameters;
-}
-
 class RectListEmitter {
 public:
-	RectListEmitter(const std::vector<Parameter>& parameters_, spv::ExecutionModel model)
+	RectListEmitter(const std::vector<RectListParameter>& parameters_, spv::ExecutionModel model)
 	    : parameters(parameters_) {
 		builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
 
@@ -103,18 +67,37 @@ public:
 			    Load(vec4_float_type, Access(ptr_input_vec4_float, gl_in, Int(i), Int(0)));
 		}
 
+		const auto float_zero      = Constant(float_type, 0u);
+		const auto float_two       = Constant(float_type, std::bit_cast<uint32_t>(2.0f));
+		const auto float_eps       = Constant(float_type, std::bit_cast<uint32_t>(1e-20f));
+		const auto float_minus_one = Constant(float_type, std::bit_cast<uint32_t>(-1.0f));
+
+		std::array<uint32_t, 3> screen_xy {};
+		for (uint32_t i = 0; i < screen_xy.size(); i++) {
+			const auto raw_xy = Result(spv::OpVectorShuffle, vec2_float_type, positions[i],
+			                           positions[i], 0u, 1u);
+			const auto w      = Result(spv::OpCompositeExtract, float_type, positions[i], 3u);
+			const auto w_abs  = Result(spv::OpSelect, float_type,
+			                           Result(spv::OpFOrdLessThan, bool_type, w, float_zero),
+			                           Result(spv::OpFNegate, float_type, w), w);
+			const auto w_ok   = Result(spv::OpFOrdGreaterThan, bool_type, w_abs, float_eps);
+			const auto safe_w = Result(spv::OpSelect, float_type, w_ok, w, float_one);
+			const auto inv_w  = Result(spv::OpFDiv, float_type, float_one, safe_w);
+			const auto px     = Result(spv::OpFMul, float_type,
+			                           Result(spv::OpCompositeExtract, float_type, raw_xy, 0u), inv_w);
+			const auto py     = Result(spv::OpFMul, float_type,
+			                           Result(spv::OpCompositeExtract, float_type, raw_xy, 1u), inv_w);
+			screen_xy[i]      = Result(spv::OpCompositeConstruct, vec2_float_type, px, py);
+		}
+
 		std::array<uint32_t, 3> coordinate_equal {};
 		for (uint32_t i = 0; i < coordinate_equal.size(); i++) {
-			const auto left =
-			    Result(spv::OpVectorShuffle, vec2_float_type, positions[i], positions[i], 0u, 1u);
-			const auto right = Result(spv::OpVectorShuffle, vec2_float_type,
-			                          positions[(i + 1u) % 3u], positions[(i + 1u) % 3u], 0u, 1u);
-			coordinate_equal[i] = Result(spv::OpFOrdEqual, vec2_bool_type, left, right);
+			coordinate_equal[i] =
+			    Result(spv::OpFOrdEqual, vec2_bool_type, screen_xy[i], screen_xy[(i + 1u) % 3u]);
 		}
 
 		std::array<uint32_t, 3> barycentric {};
 		std::array<uint32_t, 3> edge_vertex {};
-		const auto float_minus_one = Constant(float_type, std::bit_cast<uint32_t>(-1.0f));
 		for (uint32_t i = 0; i < edge_vertex.size(); i++) {
 			const auto previous = (i + 2u) % 3u;
 			const auto xy =
@@ -126,12 +109,45 @@ public:
 			           Result(spv::OpCompositeExtract, bool_type, coordinate_equal[i], 1u),
 			           Result(spv::OpCompositeExtract, bool_type, coordinate_equal[previous], 0u));
 			edge_vertex[i] = Result(spv::OpLogicalOr, bool_type, xy, yx);
-			barycentric[i] =
-			    Result(spv::OpSelect, float_type, edge_vertex[i], float_minus_one, float_one);
 		}
 
-		auto vertex_index = Result(spv::OpSelect, int_type, edge_vertex[2], Int(2), Int(0));
-		vertex_index      = Result(spv::OpSelect, int_type, edge_vertex[1], Int(1), vertex_index);
+		const auto any_edge =
+		    Result(spv::OpLogicalOr, bool_type, edge_vertex[0],
+		           Result(spv::OpLogicalOr, bool_type, edge_vertex[1], edge_vertex[2]));
+		auto axis_vertex = Result(spv::OpSelect, int_type, edge_vertex[2], Int(2), Int(0));
+		axis_vertex      = Result(spv::OpSelect, int_type, edge_vertex[1], Int(1), axis_vertex);
+		axis_vertex      = Result(spv::OpSelect, int_type, edge_vertex[0], Int(0), axis_vertex);
+
+		// Fallback for rotated, sheared, or projective rects: choose corner with minimum cos^2.
+		std::array<uint32_t, 3> cos_sq {};
+		for (uint32_t i = 0; i < cos_sq.size(); i++) {
+			const auto ea  = Result(spv::OpFSub, vec2_float_type, screen_xy[(i + 1u) % 3u],
+			                        screen_xy[i]);
+			const auto eb  = Result(spv::OpFSub, vec2_float_type, screen_xy[(i + 2u) % 3u],
+			                        screen_xy[i]);
+			const auto ab  = Result(spv::OpDot, float_type, ea, eb);
+			const auto aa  = Result(spv::OpDot, float_type, ea, ea);
+			const auto bb  = Result(spv::OpDot, float_type, eb, eb);
+			const auto num = Result(spv::OpFMul, float_type, ab, ab);
+			const auto den = Result(spv::OpFMul, float_type, aa, bb);
+			const auto ok  = Result(spv::OpFOrdGreaterThan, bool_type, den, float_zero);
+			const auto ratio =
+			    Result(spv::OpFDiv, float_type, num, Result(spv::OpSelect, float_type, ok, den, float_one));
+			cos_sq[i] = Result(spv::OpSelect, float_type, ok, ratio, float_two);
+		}
+		const auto pick_c1     = Result(spv::OpFOrdLessThan, bool_type, cos_sq[1], cos_sq[0]);
+		const auto best_01     = Result(spv::OpSelect, float_type, pick_c1, cos_sq[1], cos_sq[0]);
+		const auto geo_01      = Result(spv::OpSelect, int_type, pick_c1, Int(1), Int(0));
+		const auto pick_c2     = Result(spv::OpFOrdLessThan, bool_type, cos_sq[2], best_01);
+		const auto geo_vertex  = Result(spv::OpSelect, int_type, pick_c2, Int(2), geo_01);
+		const auto vertex_index =
+		    Result(spv::OpSelect, int_type, any_edge, axis_vertex, geo_vertex);
+		for (uint32_t i = 0; i < barycentric.size(); i++) {
+			barycentric[i] =
+			    Result(spv::OpSelect, float_type,
+			           Result(spv::OpIEqual, bool_type, vertex_index, Int(static_cast<int32_t>(i))),
+			           float_minus_one, float_one);
+		}
 		const auto invocation = Load(int_type, invocation_id);
 		const auto is_fourth  = Result(spv::OpIEqual, bool_type, invocation, Int(3));
 		const auto index = Result(spv::OpSMod, int_type,
@@ -315,8 +331,8 @@ private:
 		              Result(spv::OpFAdd, vec4_float_type, p1, p2));
 	}
 
-	Builder                       builder {SpirvVersion15};
-	const std::vector<Parameter>& parameters;
+	Builder                                builder {SpirvVersion15};
+	const std::vector<RectListParameter>&  parameters;
 	std::vector<uint32_t>         interfaces;
 	std::vector<uint32_t>         inputs;
 	std::vector<uint32_t>         outputs;
@@ -346,9 +362,39 @@ private:
 
 } // namespace
 
+std::vector<RectListParameter> GetRectListParameters(const ShaderVertexInputInfo& vertex_info,
+                                                     const ShaderPixelInputInfo*  pixel_info) {
+	if (pixel_info == nullptr) {
+		return {};
+	}
+	EXIT_IF(pixel_info->input_num > ShaderVertexInputInfo::RES_MAX);
+	EXIT_IF(pixel_info->stage.program == nullptr);
+
+	std::vector<uint32_t> active_inputs;
+	for (const auto& input: pixel_info->stage.program->info.inputs) {
+		if (input.kind == ShaderRecompiler::IR::StageInputKind::Parameter) {
+			active_inputs.push_back(input.location);
+		}
+	}
+
+	std::vector<RectListParameter> parameters;
+	std::array<bool, 32>           output_locations {};
+	for (const auto input: active_inputs) {
+		const auto input_location  = ShaderPixelParameterMappedLocation(*pixel_info, input);
+		const auto output_location = ShaderPixelParameterLocation(*pixel_info, active_inputs, input);
+		if ((vertex_info.stage.program->param_export_mask & (1u << input_location)) != 0 &&
+		    !output_locations[output_location]) {
+			parameters.push_back({input_location, output_location,
+			                      ShaderPixelParameterIsFlat(*pixel_info, input)});
+			output_locations[output_location] = true;
+		}
+	}
+	return parameters;
+}
+
 RectListShaders BuildRectListShaders(const ShaderVertexInputInfo& vertex_info,
                                      const ShaderPixelInputInfo*  pixel_info) {
-	const auto      parameters = GetParameters(vertex_info, pixel_info);
+	const auto      parameters = GetRectListParameters(vertex_info, pixel_info);
 	RectListEmitter control(parameters, spv::ExecutionModelTessellationControl);
 	RectListEmitter evaluation(parameters, spv::ExecutionModelTessellationEvaluation);
 	return {control.EmitControl(), evaluation.EmitEvaluation()};

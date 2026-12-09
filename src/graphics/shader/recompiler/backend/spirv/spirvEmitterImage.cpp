@@ -97,8 +97,12 @@ uint32_t GatherMip(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Memory
 		              ConstantF32Value(state, 1.0f / 256.0f));
 	};
 	const auto sampler_control = ctx.Arg(inst, 6);
-	const auto preclamp = Binary(state, spv::OpINotEqual, TypeBool(state),
-	                            Extract(sampler_control, 28, 1), ConstantU32(state, 0));
+	const auto mip_filter = Extract(sampler_control, 26, 2);
+	const auto mip_point = Binary(state, spv::OpIEqual, TypeBool(state),
+	                              mip_filter, ConstantU32(state, 1));
+	const auto raw_preclamp = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                                 Extract(sampler_control, 28, 1), ConstantU32(state, 0));
+	const auto preclamp = Binary(state, spv::OpLogicalAnd, TypeBool(state), mip_point, raw_preclamp);
 	const auto half = ConstantF32Value(state, 0.5f);
 	const auto zero = ZeroF32(state);
 	const auto base = Unary(state, spv::OpConvertUToF, TypeF32(state),
@@ -114,13 +118,16 @@ uint32_t GatherMip(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Memory
 	// T# minimum LOD is in physical mip space and applies after the S# view-relative clamp.
 	lod = EmitGlsl<GLSLstd450FMax, IR::Type::F32>(state, lod, minimum);
 	lod = EmitGlsl<GLSLstd450FClamp, IR::Type::F32>(state, lod, zero, last);
+	const auto postclamp = Binary(
+	    state, spv::OpLogicalAnd, TypeBool(state), mip_point,
+	    Unary(state, spv::OpLogicalNot, TypeBool(state), raw_preclamp));
 	lod = Binary(state, spv::OpFAdd, TypeF32(state), lod,
-	             Select(state, TypeF32(state), preclamp, zero, half));
-	// The clamped value is nonnegative, so conversion performs the integer mip rounding.
+	             Select(state, TypeF32(state), postclamp, half, zero));
+	// The clamped value is nonnegative, so conversion truncates to floor(lod).
 	const auto mip = EmitUMin32(state, Unary(state, spv::OpConvertFToU, TypeU32(state), lod),
 	                           ConstantU32(state, mip_count - 1u));
 	const auto mip_none = Binary(state, spv::OpIEqual, TypeBool(state),
-	                            Extract(sampler_control, 26, 2), ConstantU32(state, 0));
+	                            mip_filter, ConstantU32(state, 0));
 	return Select(state, TypeU32(state), mip_none, ConstantU32(state, 0), mip);
 }
 
@@ -283,11 +290,120 @@ uint32_t ResultVector(ValueEmitContext& ctx, uint32_t value,
 	return result;
 }
 
-uint32_t QueryDimensions(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
-                         const IR::Inst& address) {
-	const auto  dimension = ctx.state.program.info.images.at(mem.resource).dimension;
+struct IndirectImageRunDesc {
+	uint32_t first     = 0;
+	uint32_t count     = 0;
+	uint32_t resource  = 0;
+	uint32_t slot_bias = 0;
+};
+
+bool SameIndirectImageGroup(const IR::ImageResource& a, const IR::ImageResource& b,
+                            bool check_swizzle) {
+	return IR::DescriptorBindingForImage(a) == IR::DescriptorBindingForImage(b) &&
+	       a.resource_class == b.resource_class &&
+	       a.numeric_class == b.numeric_class &&
+	       a.dimension == b.dimension &&
+	       a.mip_mode == b.mip_mode &&
+	       a.mip_count == b.mip_count &&
+	       a.conversion_format == b.conversion_format &&
+	       (!check_swizzle || a.shader_swizzle == b.shader_swizzle) &&
+	       a.read == b.read &&
+	       a.written == b.written &&
+	       a.atomic == b.atomic &&
+	       a.atomic64 == b.atomic64 &&
+	       a.unfiltered_access_only == b.unfiltered_access_only &&
+	       a.depth_compare == b.depth_compare &&
+	       a.cube == b.cube &&
+	       a.r128 == b.r128;
+}
+
+uint32_t EmitIndirectImageBinaryResolveRange(
+    EmitterState& state, uint32_t selected,
+    const std::vector<IndirectImageRunDesc>& runs,
+    const std::vector<uint32_t>& run_groups, uint32_t lo, uint32_t hi) {
+	constexpr uint32_t LeafMaxRuns = 8u;
+	const auto u32_type  = TypeU32(state);
+	const auto bool_type = TypeBool(state);
+	const auto pair_type = TypeU32Vector(state, 2);
+	if (hi - lo <= LeafMaxRuns) {
+		bool same_group = true;
+		for (uint32_t i = lo + 1u; i < hi; ++i) {
+			if (run_groups[i] != run_groups[lo]) {
+				same_group = false;
+				break;
+			}
+		}
+		auto group = ConstantU32(state, run_groups[lo]);
+		auto bias  = ConstantU32(state, runs[lo].slot_bias);
+		for (uint32_t i = lo + 1u; i < hi; ++i) {
+			const auto at_or_after = Binary(state, spv::OpUGreaterThanEqual, bool_type,
+			                                selected, ConstantU32(state, runs[i].first));
+			if (!same_group) {
+				group = Select(state, u32_type, at_or_after,
+				               ConstantU32(state, run_groups[i]), group);
+			}
+			bias = Select(state, u32_type, at_or_after,
+			              ConstantU32(state, runs[i].slot_bias), bias);
+		}
+		const auto slot   = Binary(state, spv::OpIAdd, u32_type, selected, bias);
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, pair_type, result, group, slot);
+		return result;
+	}
+	const auto mid         = lo + (hi - lo) / 2u;
+	const auto left_label  = state.builder.AllocateId();
+	const auto right_label = state.builder.AllocateId();
+	const auto merge_label = state.builder.AllocateId();
+	const auto go_left     = Binary(state, spv::OpULessThan, bool_type, selected,
+	                                ConstantU32(state, runs[mid].first));
+	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, go_left, left_label, right_label);
+	EmitLabel(state, left_label);
+	const auto left_value = EmitIndirectImageBinaryResolveRange(
+	    state, selected, runs, run_groups, lo, mid);
+	const auto left_exit = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+	EmitLabel(state, right_label);
+	const auto right_value = EmitIndirectImageBinaryResolveRange(
+	    state, selected, runs, run_groups, mid, hi);
+	const auto right_exit = state.current_label;
+	state.builder.AddFunction(spv::OpBranch, merge_label);
+	EmitLabel(state, merge_label);
+	const auto merged = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpPhi, pair_type, merged, left_value, left_exit,
+	                          right_value, right_exit);
+	return merged;
+}
+
+uint32_t EmitIndirectImageResolverFunction(EmitterState& state,
+                                           const std::vector<IndirectImageRunDesc>& runs,
+                                           const std::vector<uint32_t>& run_groups) {
+	const auto saved_label = state.current_label;
+	const auto u32_type    = TypeU32(state);
+	const auto pair_type   = TypeU32Vector(state, 2);
+	const auto signature   = state.builder.Type(spv::OpTypeFunction, pair_type, u32_type);
+	const auto function_id = state.builder.AllocateId();
+	const auto selected_id = state.builder.AllocateId();
+	state.builder.AddName(function_id, "resolve_indirect_image");
+	state.builder.EmitHelperFunction([&] {
+		state.builder.AddFunction(spv::OpFunction, pair_type, function_id,
+		                          spv::FunctionControlMaskNone, signature);
+		state.builder.AddFunction(spv::OpFunctionParameter, u32_type, selected_id);
+		EmitLabel(state, state.builder.AllocateId());
+		const auto result = EmitIndirectImageBinaryResolveRange(
+		    state, selected_id, runs, run_groups, 0u, static_cast<uint32_t>(runs.size()));
+		state.builder.AddFunction(spv::OpReturnValue, result);
+		state.builder.AddFunction(spv::OpFunctionEnd);
+	});
+	state.current_label = saved_label;
+	return function_id;
+}
+
+uint32_t QueryDimensions(ValueEmitContext& ctx, uint32_t resource, uint32_t array_index,
+                         const IR::MemoryInfo& mem, const IR::Inst& address) {
+	const auto  dimension = ctx.state.program.info.images.at(resource).dimension;
 	const auto& info      = ImageDimensionInfoFor(dimension);
-	const auto  image     = LoadImageDescriptor(ctx.state, mem.resource);
+	const auto  image     = LoadImageDescriptor(ctx.state, resource, 0u, array_index);
 	const auto  size      = ctx.state.builder.AllocateId();
 	if (info.multisampled != 0u) {
 		ctx.state.builder.AddFunction(spv::OpImageQuerySize,
@@ -687,6 +803,44 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	    image.indirect_resources.size() < 2u) {
 		ctx.Fail(inst, "has no indirect image runtime mapping");
 	}
+	if (image.indirect_packed_bindings) {
+		const auto root_binding = IR::ImageBindingIndex(*IR::DescriptorBindingForImage(image));
+		const uint32_t default_packed = (root_binding << 24u) | image.descriptor_index;
+		const auto packed = EmitIndirectResourceIndex(
+		    state, key, image.indirect_mapping_offset, image.indirect_search_iterations,
+		    default_packed);
+		const auto binding_index = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+		                                  packed, ConstantU32(state, 24u));
+		const auto slot = Binary(state, spv::OpBitwiseAnd, TypeU32(state), packed,
+		                         ConstantU32(state, 0x00ffffffu));
+		struct PackedGroup {
+			uint32_t binding_index;
+			uint32_t resource;
+		};
+		std::vector<PackedGroup> groups;
+		for (const auto resource : image.indirect_resources) {
+			const auto& candidate = state.program.info.images[resource];
+			const auto idx = IR::ImageBindingIndex(*IR::DescriptorBindingForImage(candidate));
+			if (std::ranges::none_of(groups, [&](const auto& g) { return g.binding_index == idx; })) {
+				groups.push_back({idx, resource});
+			}
+		}
+		std::ranges::sort(groups, [](const auto& a, const auto& b) {
+			return a.binding_index < b.binding_index;
+		});
+		if (groups.size() == 1u) {
+			return emit(groups[0].resource, slot);
+		}
+		auto group_id = ConstantU32(state, 0u);
+		for (uint32_t g = 1u; g < groups.size(); ++g) {
+			const auto match = Binary(state, spv::OpIEqual, TypeBool(state), binding_index,
+			                          ConstantU32(state, groups[g].binding_index));
+			group_id = Select(state, TypeU32(state), match, ConstantU32(state, g), group_id);
+		}
+		return EmitIndexSwitch(state, group_id, static_cast<uint32_t>(groups.size()),
+		                       result_type,
+		                       [&](uint32_t g) { return emit(groups[g].resource, slot); });
+	}
 	const auto selected = EmitIndirectResourceIndex(
 	    state, key, image.indirect_mapping_offset, image.indirect_search_iterations, 0u);
 	struct ImageRun {
@@ -705,6 +859,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 			const auto& first = state.program.info.images[run.resource];
 			const auto next_slot = run.slot_bias + ordinal;
 			if (candidate.dimension == first.dimension && candidate.cube == first.cube &&
+			    candidate.atomic64 == first.atomic64 &&
 			    IR::DescriptorBindingForImage(first) == kind &&
 			    (inst.GetOpcode() != IR::ValueOpcode::ImageWrite ||
 			     candidate.shader_swizzle == first.shader_swizzle) &&
@@ -719,6 +874,68 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		}
 		runs.push_back({ordinal, 1u, resource,
 		                candidate.descriptor_index - ordinal});
+	}
+	if (runs.size() > 8u) {
+		const bool check_swizzle = inst.GetOpcode() == IR::ValueOpcode::ImageWrite;
+		const uint64_t key =
+		    (static_cast<uint64_t>(image.indirect_root) << 1u) | (check_swizzle ? 1ull : 0ull);
+		auto it = state.indirect_image_resolvers.find(key);
+		if (it == state.indirect_image_resolvers.end()) {
+			std::vector<IndirectImageRunDesc> normalized_runs;
+			normalized_runs.reserve(runs.size() + 1u);
+			for (size_t i = 0; i < runs.size(); ++i) {
+				const auto& r = runs[i];
+				if (i == 0u && r.count > 1u && image.descriptor_index != r.slot_bias) {
+					normalized_runs.push_back({0u, 1u, r.resource, image.descriptor_index});
+					normalized_runs.push_back({1u, r.count - 1u, r.resource, r.slot_bias});
+				} else {
+					normalized_runs.push_back({r.first, r.count, r.resource, r.slot_bias});
+				}
+			}
+			std::vector<EmitterState::IndirectImageGroup> groups;
+			std::vector<uint32_t>                         run_groups(normalized_runs.size());
+			for (size_t i = 0; i < normalized_runs.size(); ++i) {
+				const auto& r         = normalized_runs[i];
+				const auto& candidate = state.program.info.images[r.resource];
+				uint32_t    group_idx = UINT32_MAX;
+				for (uint32_t g = 0; g < groups.size(); ++g) {
+					const auto& rep = state.program.info.images[groups[g].resource];
+					if (SameIndirectImageGroup(candidate, rep, check_swizzle)) {
+						group_idx = g;
+						break;
+					}
+				}
+				if (group_idx == UINT32_MAX) {
+					group_idx = static_cast<uint32_t>(groups.size());
+					groups.push_back({r.resource, 0u});
+				}
+				groups[group_idx].total_count += r.count;
+				run_groups[i] = group_idx;
+			}
+			const auto function_id =
+			    EmitIndirectImageResolverFunction(state, normalized_runs, run_groups);
+			it = state.indirect_image_resolvers
+			         .emplace(key,
+			                  EmitterState::IndirectImageResolver{function_id, std::move(groups)})
+			         .first;
+		}
+		const auto& resolver = it->second;
+		const auto  resolved = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpFunctionCall, TypeU32Vector(state, 2), resolved,
+		                          resolver.function_id, selected);
+		const auto group_id  = state.builder.AllocateId();
+		const auto slot      = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), group_id, resolved, 0u);
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), slot, resolved, 1u);
+		const auto EmitGroup = [&](uint32_t index) {
+			const auto& group = resolver.groups[index];
+			return emit(group.resource, group.total_count == 1u ? 0u : slot);
+		};
+		return resolver.groups.size() == 1u
+		           ? EmitGroup(0u)
+		           : EmitIndexSwitch(state, group_id,
+		                             static_cast<uint32_t>(resolver.groups.size()),
+		                             result_type, EmitGroup);
 	}
 	const auto EmitRun = [&](uint32_t index) {
 		const auto& run = runs[index];
@@ -852,7 +1069,11 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto* address = ctx.ImageAddress(inst.Arg(image_info.needs_sampler ? 2 : 1));
 	if (op == IR::ValueOpcode::ImageQueryDimensions) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
-		ctx.Define(inst, QueryDimensions(ctx, mem, *address));
+		ctx.Define(inst, EmitImageAccess(
+		                     ctx, inst, TypeU32Vector(state, 4),
+		                     [&](uint32_t resource, uint32_t array_index) {
+			                     return QueryDimensions(ctx, resource, array_index, mem, *address);
+		                     }));
 		return;
 	}
 	if (image_info.needs_sampler &&
@@ -873,26 +1094,35 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	if (op == IR::ValueOpcode::ImageQueryLod) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
-		const auto dimension = image.dimension;
-		const auto sampled = MakeSampledImage(state, mem.resource,
-		                                     LoadSamplerDescriptor(state, mem.sampler));
-		const auto lod       = state.builder.AllocateId();
-		state.builder.AddFunction(
-		    spv::OpImageQueryLod, TypeF32Vector(state, 2), lod, sampled,
-		    CoordF32(ctx, mem, *address, 0, ImageDimensionInfoFor(dimension).spatial_components,
-		             image.cube));
-		uint32_t values[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0),
-		                      ConstantU32(state, 0)};
-		for (uint32_t index = 0; index < 2u; index++) {
-			const auto component = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, lod,
-			                          index);
-			values[index] = FloatBits(ctx, component);
-		}
-		const auto result = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result,
-		                          values[0], values[1], values[2], values[3]);
-		ctx.Define(inst, result);
+		const auto samplers = LoadImageSamplers(ctx, inst);
+		ctx.Define(inst, EmitImageAccess(
+		    ctx, inst, TypeU32Vector(state, 4),
+		    [&](uint32_t resource, uint32_t array_index) {
+			    const auto& candidate = state.program.info.images[resource];
+			    const auto dimension = candidate.dimension;
+			    const auto sampler =
+			        samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
+			    const auto sampled = MakeSampledImage(
+			        state, resource, sampler.id, 0u, array_index, sampler.dynamic);
+			    const auto lod = state.builder.AllocateId();
+			    state.builder.AddFunction(
+			        spv::OpImageQueryLod, TypeF32Vector(state, 2), lod, sampled,
+			        CoordF32(ctx, mem, *address, 0,
+			                 ImageDimensionInfoFor(dimension).spatial_components,
+			                 candidate.cube));
+			    uint32_t values[4] = {ConstantU32(state, 0), ConstantU32(state, 0),
+			                          ConstantU32(state, 0), ConstantU32(state, 0)};
+			    for (uint32_t index = 0; index < 2u; index++) {
+				    const auto component = state.builder.AllocateId();
+				    state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state),
+				                              component, lod, index);
+				    values[index] = FloatBits(ctx, component);
+			    }
+			    const auto result = state.builder.AllocateId();
+			    state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4),
+			                              result, values[0], values[1], values[2], values[3]);
+			    return result;
+		    }));
 		return;
 	}
 	if (op == IR::ValueOpcode::ImageRead) {
@@ -1091,32 +1321,39 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return;
 	}
 	if (image_info.access == IR::ImageAccess::Atomic) {
-		const auto dimension = image.dimension;
 		const auto result_type = TypeId(state, inst.GetType());
 		const auto zero = image.atomic64 ? ConstantU64(state, 0) : ConstantU32(state, 0);
-		ctx.Define(inst, EmitValueOrDefaultIfCondition(
-		                     state, ctx.Arg(inst, inst.NumArgs() - 1), result_type, zero, [&]() {
-			           const auto pointer      = state.builder.AllocateId();
-			           const auto pointer_type =
-			               state.builder.Type(spv::OpTypePointer, spv::StorageClassImage,
-			                                  image.atomic64 ? TypeU64(state) : TypeU32(state));
-			           state.builder.AddFunction(spv::OpImageTexelPointer, pointer_type, pointer,
-			                                     ImageDescriptorPointer(state, mem.resource),
-			                                     CoordU32(ctx, mem, *address, dimension),
-			                                     ConstantU32(state, 0));
-			           if (op == IR::ValueOpcode::ImageAtomicFMin32 ||
-			               op == IR::ValueOpcode::ImageAtomicFMax32) {
-				           return AtomicUpdate(state, pointer, IR::ResourceKind::Image,
-				                               [&](uint32_t old) {
-					                               return EmitFloatAtomicReplacement(
-					                                   state, old, ctx.Arg(inst, 2),
-					                                   op == IR::ValueOpcode::ImageAtomicFMax32);
-				                               });
-			           }
-			           const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
-			           return old;
-		           }));
+		ctx.Define(
+		    inst,
+		    EmitValueOrDefaultIfCondition(
+		        state, ctx.Arg(inst, inst.NumArgs() - 1), result_type, zero, [&]() {
+			        return EmitImageAccess(
+			            ctx, inst, result_type,
+			            [&](uint32_t resource, uint32_t array_index) {
+				            const auto& candidate = state.program.info.images[resource];
+				            const auto pointer      = state.builder.AllocateId();
+				            const auto pointer_type = state.builder.Type(
+				                spv::OpTypePointer, spv::StorageClassImage,
+				                candidate.atomic64 ? TypeU64(state) : TypeU32(state));
+				            state.builder.AddFunction(
+				                spv::OpImageTexelPointer, pointer_type, pointer,
+				                ImageDescriptorPointer(state, resource, 0u, array_index, true),
+				                CoordU32(ctx, mem, *address, candidate.dimension),
+				                ConstantU32(state, 0));
+				            if (op == IR::ValueOpcode::ImageAtomicFMin32 ||
+				                op == IR::ValueOpcode::ImageAtomicFMax32) {
+					            return AtomicUpdate(
+					                state, pointer, IR::ResourceKind::Image, [&](uint32_t old) {
+						                return EmitFloatAtomicReplacement(
+						                    state, old, ctx.Arg(inst, 2),
+						                    op == IR::ValueOpcode::ImageAtomicFMax32);
+					                });
+				            }
+				            const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
+				            EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
+				            return old;
+			            });
+		        }));
 		return;
 	}
 	ctx.Fail(inst, "has no image SPIR-V emitter");

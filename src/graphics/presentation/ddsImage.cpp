@@ -3,6 +3,9 @@
 #include "common/assert.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#endif
 #include "imgui_impl_vulkan.h"
 
 #include <array>
@@ -10,6 +13,13 @@
 namespace Libs::Graphics {
 
 DdsImage::~DdsImage() {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		m_metal_texture.reset();
+		m_metal_staging.reset();
+		return;
+	}
+#endif
 	if (m_descriptor != VK_NULL_HANDLE) {
 		ImGui_ImplVulkan_RemoveTexture(m_descriptor);
 	}
@@ -53,6 +63,40 @@ bool DdsImage::Load(const std::filesystem::path& path) {
 		LOGF("[Splash] host does not support BC7 textures\n");
 		return false;
 	}
+
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		std::string err;
+		m_metal_staging =
+		    MetalBuffer::Create(m_graphics.metal_device, size, true, "DdsImageStaging", &err);
+		if (m_metal_staging == nullptr || m_metal_staging->Mapped() == nullptr) {
+			LOGF("[Splash] could not allocate Metal DDS upload buffer: %s\n", err.c_str());
+			m_metal_staging.reset();
+			return false;
+		}
+		file.Read(m_metal_staging->Mapped(), size, &read);
+		if (read != size) {
+			m_metal_staging.reset();
+			return false;
+		}
+		MetalTextureDesc tex_desc {};
+		tex_desc.pixel_format = MetalPixelFormatFromVk(format);
+		tex_desc.texture_type = MetalTextureTypeFromImageType(vk::ImageType::e2D, 1, 1);
+		tex_desc.width        = width;
+		tex_desc.height       = height;
+		tex_desc.usage_shader_read = true;
+		tex_desc.shared_storage    = false;
+		tex_desc.label             = "SplashDds";
+		m_metal_texture = MetalTexture::Create(m_graphics.metal_device, tex_desc, &err);
+		if (m_metal_texture == nullptr) {
+			LOGF("[Splash] could not allocate Metal DDS texture: %s\n", err.c_str());
+			m_metal_staging.reset();
+			return false;
+		}
+		m_metal_uploaded = false;
+		return true;
+	}
+#endif
 
 	vk::BufferCreateInfo buffer {};
 	buffer.size  = size;
@@ -130,7 +174,28 @@ void DdsImage::Upload(vk::CommandBuffer command) {
 	m_image.state.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
 }
 
+#if defined(__APPLE__)
+void DdsImage::UploadMetal(MetalCommandSession& session) {
+	if (m_metal_uploaded || m_metal_texture == nullptr || m_metal_staging == nullptr) {
+		return;
+	}
+	const uint64_t row_bytes =
+	    ((static_cast<uint64_t>(m_metal_texture->Width()) + 3u) / 4u) * 16u;
+	session.UploadTexture2D(m_metal_staging->NativeHandle(), 0, row_bytes,
+	                        m_metal_staging->Size(), m_metal_texture->NativeHandle(), 0, 0,
+	                        m_metal_texture->Width(), m_metal_texture->Height(), 1);
+	m_metal_uploaded = true;
+}
+#endif
+
 ImTextureRef DdsImage::Texture() const {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return ImTextureRef {static_cast<ImTextureID>(
+		    reinterpret_cast<uintptr_t>(m_metal_texture != nullptr ? m_metal_texture->NativeHandle()
+		                                                           : nullptr))};
+	}
+#endif
 	return ImTextureRef {static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(m_descriptor))};
 }
 

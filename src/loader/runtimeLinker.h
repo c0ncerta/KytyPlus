@@ -65,8 +65,10 @@ struct ThreadLocalStorage {
 	uint64_t image_vaddr   = 0;
 	uint64_t init_size     = 0;
 	uint64_t image_size    = 0;
-	uint64_t tcb_offset    = 0;
-	uint64_t handler_vaddr = 0;
+	uint64_t tcb_offset       = 0;
+	uint64_t handler_vaddr    = 0;
+	uint64_t trampoline_vaddr = 0;
+	uint64_t trampoline_size  = 0;
 
 	std::vector<uint8_t>           init_image;
 	std::unordered_map<int, Block> tlss;
@@ -217,6 +219,7 @@ private:
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 bool TestMainEntryUsesGuestStack();
 bool TestModuleRelocationUsesWritableHostMapping();
+void TestPatchGuestTls(uint64_t handler, uint64_t address, uint64_t size);
 #endif
 
 } // namespace Loader

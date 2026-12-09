@@ -214,6 +214,11 @@ Fsr31Upscaler::Result Fsr31Upscaler::Dispatch(CommandBuffer& producer, const Fsr
     return Result::Unavailable;
 #else
     auto& state = *m_impl;
+#if defined(__APPLE__)
+    if (producer.GetGraphics().use_metal) {
+        return Result::Unavailable;
+    }
+#endif
     if (state.disabled || producer.IsInvalid() || !Validate(in) || !std::isfinite(sharpness)) {
         state.history_reset = true;
         return Result::Unavailable;

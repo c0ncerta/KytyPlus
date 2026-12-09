@@ -23,6 +23,10 @@
 #include "graphics/shader/shader.h"
 #include "kernel/eventQueue.h"
 #include "kernel/memory.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalHandles.h"
+#include "graphics/metal/metalRuntime.h"
+#endif
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
@@ -376,7 +380,13 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (has_storage_writes) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
+#if defined(__APPLE__)
+		if (!m_context.GetGraphics().use_metal) {
+			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		}
+#else
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+#endif
 	}
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
@@ -439,6 +449,24 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	}
 
+#if defined(__APPLE__)
+	if (m_context.GetGraphics().use_metal) {
+		auto* session = buffer.MetalSession();
+		EXIT_IF(session == nullptr);
+		if (program.shader_hash == 0x3aa85d196974952bull ||
+		    program.shader_hash == 0x54813e27cf34564eull) {
+			LOGF("[cs-dispatch] hash=0x%016" PRIx64 " tick=%" PRIu64 " groups=%ux%ux%u local=%ux%ux%u mode=0x%x use_td=%d\n",
+			     program.shader_hash, m_context.GetCommandScheduler().CurrentTick(),
+			     thread_group_x, thread_group_y, thread_group_z,
+			     input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2],
+			     mode, use_thread_dimensions ? 1 : 0);
+		}
+		session->DispatchThreadgroups(thread_group_x, thread_group_y, thread_group_z);
+		session->ComputeMemoryBarrier(true, true);
+		ResetBindings();
+		return;
+	}
+#endif
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 
@@ -498,8 +526,26 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
 	    });
 	if (has_storage_writes) {
+#if defined(__APPLE__)
+		if (!m_context.GetGraphics().use_metal) {
+			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		}
+#else
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+#endif
 	}
+#if defined(__APPLE__)
+	if (m_context.GetGraphics().use_metal) {
+		auto* session = buffer.MetalSession();
+		auto* args_mtl = ToMetalBuffer(args_buffer->Handle());
+		EXIT_IF(session == nullptr || args_mtl == nullptr);
+		session->ComputeMemoryBarrier(true, true);
+		session->DispatchThreadgroupsIndirect(args_mtl->NativeHandle(), args_offset);
+		session->ComputeMemoryBarrier(true, true);
+		ResetBindings();
+		return;
+	}
+#endif
 	vk::MemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
 	barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;

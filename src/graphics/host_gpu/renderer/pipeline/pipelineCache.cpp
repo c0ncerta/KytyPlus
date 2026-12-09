@@ -19,19 +19,22 @@
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/presentation/performanceHud.h"
 #include "kernel/memory.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalRuntime.h"
+#endif
 #include "loader/systemContent.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
-#include <cstdio>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -40,7 +43,30 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr auto DriverCacheSaveInterval = std::chrono::minutes {5};
+constexpr auto     DriverCacheSaveInterval  = std::chrono::minutes {5};
+constexpr auto     MetalCacheSaveInterval   = std::chrono::seconds {5};
+constexpr uint64_t MetalCacheCheckpointAdds = 4u;
+
+#if defined(__APPLE__)
+void WriteMetalArchiveMeta(const std::filesystem::path& meta_path, void* metal_device) {
+	const auto   sig = MetalDeviceArchiveSignature(metal_device);
+	auto         meta_tmp = meta_path;
+	meta_tmp += ".tmp";
+	Common::File meta_file;
+	uint32_t     written = 0;
+	if (meta_file.Create(meta_tmp)) {
+		meta_file.Write(sig.data(), static_cast<uint32_t>(sig.size()), &written);
+	}
+	const bool flushed = !meta_file.IsInvalid() && meta_file.Flush();
+	meta_file.Close();
+	std::error_code ec;
+	if (written == sig.size() && flushed) {
+		std::filesystem::rename(meta_tmp, meta_path, ec);
+	} else {
+		std::filesystem::remove(meta_tmp, ec);
+	}
+}
+#endif
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -208,8 +234,54 @@ std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPip
 		PipelineKeyHash::Mix(hash, key.vertex_input.attributes[i].binding);
 	}
 	PipelineKeyHash::Mix(hash, XXH3_64bits(&key.static_params, sizeof(key.static_params)));
+#if defined(__APPLE__)
+	PipelineKeyHash::Mix(hash, key.metal_flip_y ? 1u : 0u);
+#endif
 	return hash;
 }
+
+#if defined(__APPLE__)
+PipelineCache::Pipeline::~Pipeline() = default;
+
+MetalAbiTranslatedShader TranslateMetalAbiVariant(std::span<const uint32_t> spirv,
+                                                  bool flip_vert_y, bool fixup_clipspace,
+                                                  uint64_t shader_id) {
+	MetalAbiOptions opts {};
+	opts.msl_major            = 3;
+	opts.msl_minor            = 2;
+	opts.use_argument_buffers = true;
+	opts.flip_vert_y          = flip_vert_y;
+	opts.fixup_clipspace      = fixup_clipspace;
+	const auto t_trans0       = std::chrono::steady_clock::now();
+	auto translated           = TranslateSpirvToMslWithAbi(spirv, opts);
+	const auto trans_ms       = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                          std::chrono::steady_clock::now() - t_trans0)
+	                          .count();
+	if (trans_ms >= 200) {
+		LOGF("MetalTranslateAbiSlow: id=%" PRIu64 " spv_words=%zu msl_kb=%zu ms=%" PRId64 "\n",
+		     shader_id, spirv.size(), translated.msl_source.size() / 1024u,
+		     static_cast<int64_t>(trans_ms));
+	}
+	if (!translated.ok) {
+		EXIT("Metal SPIRV-Cross translation failed (shader id=%" PRIu64 "): %s\n", shader_id,
+		     translated.error.c_str());
+	}
+	return translated;
+}
+
+const MetalAbiTranslatedShader& GetOrTranslateMetalShader(const ShaderProgram& program,
+                                                          bool flip_vert_y, bool fixup_clipspace) {
+	EXIT_IF(program.metal_data == nullptr || program.metal_data->spirv.empty());
+	const size_t idx =
+	    (flip_vert_y ? 1u : 0u) | (fixup_clipspace ? 2u : 0u);
+	auto& slot = program.metal_data->variants[idx];
+	if (!slot.has_value()) {
+		slot = TranslateMetalAbiVariant(program.metal_data->spirv, flip_vert_y, fixup_clipspace,
+		                                program.id);
+	}
+	return *slot;
+}
+#endif
 
 struct PipelineCache::ProgramCache {
 	struct ProgramKey {
@@ -302,6 +374,13 @@ struct PipelineCache::ProgramCache {
 	                               std::span<const uint32_t> function_code) {
 		auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 		                                               specialization, push_data_start_dword);
+		const auto is_bvh_target = [](uint64_t h) {
+			return h == 0x3aa85d196974952bull || h == 0x54813e27cf34564eull ||
+			       h == 0xfcdd557e81359f51ull || h == 0x10d7c1e7d9a669bfull ||
+			       h == 0xbc7a37f699f4d39aull || h == 0x771958961402a3c6ull ||
+			       h == 0x2dcc92b43a944219ull;
+		};
+		const bool target_dump = is_bvh_target(options.shader_hash);
 		if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, result.spirv,
 		                         options.maintenance8_enabled)) {
 			DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
@@ -309,13 +388,97 @@ struct PipelineCache::ProgramCache {
 			     options.shader_hash);
 		}
 		DumpShaderSpirv(stage_name, options.shader_hash, result.spirv);
+		if (target_dump) {
+			const auto dir = std::filesystem::path("_TargetDump");
+			Common::File::CreateDirectories(dir);
+			auto write_text = [&](const char* ext, std::string_view text) {
+				Common::File f(dir / fmt::format("{:016x}.{}", options.shader_hash, ext));
+				if (!f.IsInvalid()) f.Write(text.data(), text.size());
+			};
+			write_text("isa", result.decoded_dump);
+			write_text("ir", result.ir_dump);
+			{
+				std::string plan_txt;
+				const auto& p = result.program;
+				plan_txt += fmt::format("stage={} wave={} ud_base={} ud_cnt={} srt_complete={} srt_reads={}\n",
+				                        static_cast<uint32_t>(p.stage), p.wave_size, p.user_data_base,
+				                        p.user_data_count, p.srt_plan_complete ? 1 : 0, p.srt_reads.size());
+				auto fmt_val = [&](auto&& self, ShaderRecompiler::IR::Value v, int depth) -> std::string {
+					v = v.Resolve();
+					if (v.IsImmediate()) {
+						return v.GetType() == ShaderRecompiler::IR::Type::U32
+						           ? fmt::format("0x{:x}", v.U32())
+						           : fmt::format("imm");
+					}
+					if (v.GetType() == ShaderRecompiler::IR::Type::ScalarReg) {
+						return fmt::format("s{}", ShaderRecompiler::IR::RegIndex(v.ScalarRegister()));
+					}
+					const auto* inst = v.TryInstruction();
+					if (inst == nullptr) return "?";
+					if (depth >= 4) return std::string(ShaderRecompiler::IR::ValueOpcodeName(inst->GetOpcode()));
+					std::string s = fmt::format("{}(", ShaderRecompiler::IR::ValueOpcodeName(inst->GetOpcode()));
+					for (size_t a = 0; a < inst->NumArgs(); ++a) {
+						if (a) s += ",";
+						s += self(self, inst->Arg(a), depth + 1);
+					}
+					s += ")";
+					return s;
+				};
+				for (size_t i = 0; i < p.srt_reads.size(); ++i) {
+					plan_txt += fmt::format("  srt[{}]: off={} val={}\n", i, p.srt_reads[i].flat_offset,
+					                        fmt_val(fmt_val, p.srt_reads[i].value, 0));
+				}
+				for (size_t i = 0; i < p.info.buffers.size(); ++i) {
+					const auto& b = p.info.buffers[i];
+					plan_txt += fmt::format("  buf_info[{}]: source={} desc_idx={} R={} W={} live={} stride={} root={} ind_cnt={}\n",
+					                        i, b.source, b.descriptor_index, b.read ? 1 : 0, b.written ? 1 : 0,
+					                        b.live ? 1 : 0, b.packed_stride, b.indirect_root, b.indirect_resources.size());
+					if (b.source < p.descriptor_sources.size()) {
+						const auto& ds = p.descriptor_sources[b.source];
+						plan_txt += fmt::format("    ds[{}]: dw=[{}, {}, {}, {}]\n", b.source,
+						                        fmt_val(fmt_val, ds.dwords[0], 0), fmt_val(fmt_val, ds.dwords[1], 0),
+						                        fmt_val(fmt_val, ds.dwords[2], 0), fmt_val(fmt_val, ds.dwords[3], 0));
+					}
+				}
+				plan_txt += fmt::format("  descriptor_sources={}\n", p.descriptor_sources.size());
+				write_text("plan", plan_txt);
+			}
+			Common::File spv_f(dir / fmt::format("{:016x}.spv", options.shader_hash));
+			if (!spv_f.IsInvalid()) spv_f.Write(result.spirv.data(), result.spirv.size() * sizeof(uint32_t));
+		}
 
+#if defined(__APPLE__)
+		if (graphics.use_metal) {
+			auto data    = std::make_shared<MetalShaderVariants>();
+			data->spirv  = std::move(result.spirv);
+			ShaderProgram prog {.id = ++next_shader_id, .module = nullptr, .metal_data = data};
+			data->flat_alias_locations_mask = CollectMetalFlatAliasLocationMask(data->spirv);
+			if (data->flat_alias_locations_mask == 0 || target_dump) {
+				const auto& translated_msl = GetOrTranslateMetalShader(prog, false, false);
+				if (target_dump) {
+					const auto dir = std::filesystem::path("_TargetDump");
+					Common::File::CreateDirectories(dir);
+					Common::File f(dir / fmt::format("{:016x}.metal", options.shader_hash));
+					if (!f.IsInvalid()) {
+						f.Write(translated_msl.msl_source.data(), translated_msl.msl_source.size());
+					}
+					LOGF("[target-dump] id=%llu hash=0x%016llx spv_words=%zu msl_bytes=%zu ok=%d err=%s\n",
+					     static_cast<unsigned long long>(prog.id),
+					     static_cast<unsigned long long>(options.shader_hash),
+					     data->spirv.size(), translated_msl.msl_source.size(),
+					     translated_msl.ok ? 1 : 0, translated_msl.error.c_str());
+				}
+			}
+			return {
+			    .function_code  = {function_code.begin(), function_code.end()},
+			    .specialization = std::move(specialization),
+			    .program        = std::move(result.program).TakeCompiledInfo(),
+			    .handle         = std::move(prog),
+			};
+		}
+#endif
 		const auto module = CompileSPV(result.spirv, graphics.device);
 		EXIT_IF(module == nullptr);
-		if (options.dump_ir) {
-			LOGF("%s SPIR-V words=%" PRIu64 " wave_size=%u\n", options.dump_label,
-			     static_cast<uint64_t>(result.spirv.size()), options.wave_size);
-		}
 		return {
 		    .function_code  = {function_code.begin(), function_code.end()},
 		    .specialization = std::move(specialization),
@@ -391,13 +554,25 @@ struct PipelineCache::ProgramCache {
 			default: EXIT("invalid pipeline shader stage\n");
 		}
 		ShaderRecompiler::CompileOptions options;
-		options.stage       = stage;
+		options.stage                = stage;
 		options.maintenance8_enabled = graphics.maintenance8_enabled;
-		options.shader_hash = params.hash;
+#if defined(__APPLE__)
+		options.split_per_vertex_inputs = graphics.use_metal;
+		options.scalar_graphics_subgroups = graphics.use_metal;
+		options.emulate_int64_atomics = graphics.use_metal;
+#endif
+		options.shader_hash          = params.hash;
 		options.user_data   = user_data;
 		options.back_code      = params.back_code;
-		options.dump_ir     = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
-		options.early_dump  = options.dump_ir;
+		options.dump_ir     = Config::GetShaderLogDirection() != Config::LogDirection::Silent ||
+		                      params.hash == 0x3aa85d196974952bull ||
+		                      params.hash == 0x54813e27cf34564eull ||
+		                      params.hash == 0xfcdd557e81359f51ull ||
+		                      params.hash == 0x10d7c1e7d9a669bfull ||
+		                      params.hash == 0xbc7a37f699f4d39aull ||
+		                      params.hash == 0x771958961402a3c6ull ||
+		                      params.hash == 0x2dcc92b43a944219ull;
+		options.early_dump  = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 		options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 		options.dump_label  = label;
 		options.input_info  = stage_input;
@@ -418,7 +593,7 @@ struct PipelineCache::ProgramCache {
 		auto* current = entry == programs.end() ? &source : entry->second.call_source.get();
 		ShaderRecompiler::TranslateResult translated;
 		if (current != nullptr) {
-			if (current->call) {
+			if (!current->calls.empty()) {
 				if (entry == programs.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
 				translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
 				translated.program.source_reads = current->reads;
@@ -429,7 +604,7 @@ struct PipelineCache::ProgramCache {
 			translated = ShaderRecompiler::TranslateProgram(params.code, options);
 		}
 		if (entry == programs.end()) {
-			auto retained = source.call ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source)) : nullptr;
+			auto retained = !source.calls.empty() ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source)) : nullptr;
 			entry = programs.try_emplace(lookup_key,
 			    ShaderRecompiler::IR::ExtractResourcePlan(translated.program), std::move(retained)).first;
 			EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
@@ -471,6 +646,12 @@ struct PipelineCache::ProgramCache {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
 	~ProgramCache() {
+#if defined(__APPLE__)
+		if (graphics.use_metal) {
+			programs.clear();
+			return;
+		}
+#endif
 		for (const auto& [key, entry]: programs) {
 			(void)key;
 			for (const auto& permutation: entry.permutations) {
@@ -487,13 +668,25 @@ struct PipelineCache::ProgramCache {
 
 PipelineCache::PipelineCache(GraphicContext& graphics)
     : m_graphics(graphics), m_program_cache(std::make_unique<ProgramCache>(graphics)),
-      m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
+      m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval)
+#if defined(__APPLE__)
+      , m_next_metal_cache_save(std::chrono::steady_clock::now() + MetalCacheSaveInterval)
+#endif
+{
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
 }
 
 PipelineCache::~PipelineCache() {
 	Save();
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		m_graphics_pipelines.clear();
+		m_compute_pipelines.clear();
+		m_metal_binary_archive.reset();
+		return;
+	}
+#endif
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& [key, pipeline]: pipelines) {
 			(void)key;
@@ -510,6 +703,61 @@ PipelineCache::~PipelineCache() {
 }
 
 void PipelineCache::InitializeDriverCache() {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		const auto title_id = PipelineCacheTitleId();
+		if (title_id.empty() || m_graphics.metal_device == nullptr) {
+			return;
+		}
+		m_driver_cache_path =
+		    std::filesystem::path("_PipelineCache") / (title_id + ".metal_archive");
+		m_metal_meta_path =
+		    std::filesystem::path("_PipelineCache") / (title_id + ".metal_archive.meta");
+		const auto path = Common::PathToString(m_driver_cache_path);
+		const auto sig  = MetalDeviceArchiveSignature(m_graphics.metal_device);
+
+		bool       valid_existing = false;
+		const bool has_archives   = MetalPipelineBinaryArchive::HasOnDiskArchives(path.c_str());
+		if (has_archives && Common::File::IsFileExisting(m_metal_meta_path)) {
+			Common::File meta_file(m_metal_meta_path, Common::File::Mode::Read);
+			const auto   meta_size = meta_file.IsInvalid() ? 0 : meta_file.Size();
+			if (meta_size == sig.size() && meta_size > 0 && meta_size <= 4096) {
+				std::string cached_sig(meta_size, '\0');
+				uint32_t    read_bytes = 0;
+				meta_file.Read(cached_sig.data(), static_cast<uint32_t>(cached_sig.size()),
+				               &read_bytes);
+				valid_existing = (read_bytes == cached_sig.size() && cached_sig == sig);
+			}
+			meta_file.Close();
+		}
+
+		std::string load_err;
+		if (valid_existing) {
+			PipelineCacheLog("Metal binary archive: loading {}", path);
+			m_metal_binary_archive = MetalPipelineBinaryArchive::OpenOrCreate(
+			    m_graphics.metal_device, path.c_str(), &load_err);
+		} else {
+			if (has_archives) {
+				PipelineCacheLog("Metal binary archive: invalidating {} (signature mismatch)",
+				                 path);
+				MetalPipelineBinaryArchive::RemoveOnDiskArchives(path.c_str());
+			} else {
+				PipelineCacheLog("Metal binary archive: initializing {}", path);
+			}
+			m_metal_binary_archive =
+			    MetalPipelineBinaryArchive::OpenOrCreate(m_graphics.metal_device, nullptr, &load_err);
+		}
+		if (m_metal_binary_archive == nullptr) {
+			PipelineCacheLog("Metal binary archive: disabled ({})", load_err);
+		} else {
+			const auto air_dir = path + ".air";
+			m_metal_binary_archive->SetAirCacheDirectory(air_dir.c_str());
+			m_metal_saved_add_count = 0;
+			m_next_metal_cache_save = std::chrono::steady_clock::now() + MetalCacheSaveInterval;
+		}
+		return;
+	}
+#endif
 	const auto title_id = PipelineCacheTitleId();
 	if (title_id.empty()) {
 		return;
@@ -585,6 +833,27 @@ void PipelineCache::InitializeDriverCache() {
 }
 
 void PipelineCache::CheckpointDriverCache() {
+#if defined(__APPLE__)
+	if (m_metal_binary_archive != nullptr) {
+		const uint64_t added     = m_metal_binary_archive->AddedCount();
+		const bool     flush_now = m_metal_binary_archive->ConsumeFlushRequest();
+		if (added > m_metal_saved_add_count) {
+			m_driver_cache_dirty = true;
+			const auto now       = std::chrono::steady_clock::now();
+			if (flush_now || (added - m_metal_saved_add_count) >= MetalCacheCheckpointAdds ||
+			    now >= m_next_metal_cache_save) {
+				m_next_metal_cache_save = now + MetalCacheSaveInterval;
+				if (!Common::File::IsFileExisting(m_metal_meta_path)) {
+					WriteMetalArchiveMeta(m_metal_meta_path, m_graphics.metal_device);
+				}
+				const auto path = Common::PathToString(m_driver_cache_path);
+				m_metal_binary_archive->RequestShardSaveAsync(path.c_str());
+				m_metal_saved_add_count = added;
+			}
+		}
+		return;
+	}
+#endif
 	if (m_driver_cache == nullptr) {
 		return;
 	}
@@ -595,6 +864,29 @@ void PipelineCache::CheckpointDriverCache() {
 }
 
 void PipelineCache::Save() {
+#if defined(__APPLE__)
+	if (m_metal_binary_archive != nullptr) {
+		m_next_metal_cache_save = std::chrono::steady_clock::now() + MetalCacheSaveInterval;
+		const auto  path        = Common::PathToString(m_driver_cache_path);
+		uint64_t    saved_adds  = 0;
+		std::string err;
+		if (!m_metal_binary_archive->SavePendingDeltaAtomic(path.c_str(), &saved_adds, &err)) {
+			PipelineCacheLog("Metal binary archive: save failed ({})", err);
+			return;
+		}
+		if (saved_adds > 0 ||
+		    (m_driver_cache_dirty && !Common::File::IsFileExisting(m_metal_meta_path))) {
+			WriteMetalArchiveMeta(m_metal_meta_path, m_graphics.metal_device);
+		}
+		m_metal_saved_add_count = m_metal_binary_archive->AddedCount();
+		m_driver_cache_dirty    = false;
+		if (saved_adds > 0) {
+			PipelineCacheLog("Metal binary archive: saved delta (+{} pipelines, total +{}) to {}",
+			                 saved_adds, m_metal_saved_add_count, path);
+		}
+		return;
+	}
+#endif
 	if (m_driver_cache == nullptr || !m_driver_cache_dirty) {
 		return;
 	}
@@ -709,6 +1001,17 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 			const auto target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
 			if (rt.base.addr == 0 || target_mask == 0u) continue;
 			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
+			if (format.IsValid()) {
+				switch (Prospero::SampledTextureNumericClass(format.buffer_format)) {
+					case Prospero::TextureNumericClass::Uint:
+						pixel_info.target_uint_mask |= static_cast<uint8_t>(1u << export_index);
+						break;
+					case Prospero::TextureNumericClass::Sint:
+						pixel_info.target_sint_mask |= static_cast<uint8_t>(1u << export_index);
+						break;
+					default: break;
+				}
+			}
 			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
 			const auto mapping = pixel_info.target_export_mapping[export_index];
 			const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
@@ -744,6 +1047,8 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 			pixel_info.target_export_mapping[1] = pixel_info.target_export_mapping[0];
 		} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
 		           pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
+		           pixel_info.target_output_mode[0] != 8 &&
+		           ((pixel_info.target_uint_mask | pixel_info.target_sint_mask) & 1u) == 0u &&
 		           std::all_of(std::begin(pixel_info.target_output_mode) + 1,
 		                       std::end(pixel_info.target_output_mode),
 		                       [](uint8_t mode) { return mode == 0; })) {
@@ -979,6 +1284,12 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		}
 	}
 
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		key.metal_flip_y =
+		    clip_control.clip_disable || ctx.GetScreenViewport().viewports[0].yscale > 0.0f;
+	}
+#endif
 	if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
 		return *iter->second;
 	}
@@ -994,13 +1305,29 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	}
 
 	auto cached = std::make_unique<Pipeline>();
+#if defined(__APPLE__)
+	cached->metal_flip_vert_y = key.metal_flip_y;
+#endif
 	LogPipelineTrace("CreatePipelineInternal begin", vs_id, ps_id);
 	CreatePipelineInternal(m_graphics, *cached, rendering, key.vertex_input, vertex_info,
-	                       ps_input_info, programs, static_params, m_driver_cache);
+	                       ps_input_info, programs, static_params, m_driver_cache
+#if defined(__APPLE__)
+	                       , m_metal_binary_archive.get()
+#endif
+	);
 	LogPipelineTrace("CreatePipelineInternal done", vs_id, ps_id);
 
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		EXIT_NOT_IMPLEMENTED(cached->metal_render == nullptr);
+	} else {
+		EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
+		EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
+	}
+#else
 	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
 	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
+#endif
 
 	auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(cached));
 	EXIT_IF(!inserted);
@@ -1026,15 +1353,106 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	}
 
 	auto cached = std::make_unique<Pipeline>();
-	CreatePipelineInternal(m_graphics, *cached, input_info, compute_program.module, m_driver_cache);
+	CreatePipelineInternal(m_graphics, *cached, input_info, compute_program, m_driver_cache
+#if defined(__APPLE__)
+	                       , m_metal_binary_archive.get()
+#endif
+	);
 
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		EXIT_NOT_IMPLEMENTED(cached->metal_compute == nullptr);
+	} else {
+		EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
+		EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
+	}
+#else
 	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
 	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
+#endif
 
 	auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
 	EXIT_IF(!inserted);
 	CheckpointDriverCache();
 
 	return *iter->second;
+}
+
+void PipelineCache::PrewarmComputePipelines(std::span<const PrewarmComputeRequest> requests) {
+#if defined(__APPLE__)
+	if (!m_graphics.use_metal || requests.size() < 2) {
+		return;
+	}
+	struct PendingJob {
+		ShaderProgram             program;
+		ShaderComputeInputInfo    input_info;
+		std::unique_ptr<Pipeline> pipeline;
+	};
+	std::vector<PendingJob> jobs;
+	jobs.reserve(requests.size());
+	for (const auto& req: requests) {
+		if (req.cs_regs == nullptr || req.sh_regs == nullptr ||
+		    req.cs_regs->cs_regs.data_addr == 0) {
+			continue;
+		}
+		uint32_t probe = 0;
+		if (!Libs::LibKernel::Memory::TryReadBufferBacking(req.cs_regs->cs_regs.data_addr, &probe,
+		                                                   sizeof(probe))) {
+			continue;
+		}
+		auto       input_info = req.input_info;
+		const auto prog       = GetComputeProgram(*req.cs_regs, *req.sh_regs, input_info);
+		input_info.stage      = {};
+		if (!prog || m_compute_pipelines.contains(prog.id)) {
+			continue;
+		}
+		const bool duplicate = std::ranges::any_of(
+		    jobs, [&](const PendingJob& j) { return j.program.id == prog.id; });
+		if (duplicate) {
+			continue;
+		}
+		jobs.push_back({prog, input_info, std::make_unique<Pipeline>()});
+	}
+	if (jobs.size() < 2) {
+		return;
+	}
+
+	const auto                t0           = std::chrono::steady_clock::now();
+	std::atomic<size_t>       next_idx {0};
+	const size_t              worker_count = std::min<size_t>(jobs.size(), 6u);
+	std::vector<std::thread>  workers;
+	workers.reserve(worker_count);
+	for (size_t w = 0; w < worker_count; ++w) {
+		workers.emplace_back([&] {
+			for (;;) {
+				const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+				if (idx >= jobs.size()) {
+					break;
+				}
+				auto& job = jobs[idx];
+				CreatePipelineInternal(m_graphics, *job.pipeline, job.input_info, job.program,
+				                       m_driver_cache, m_metal_binary_archive.get());
+			}
+		});
+	}
+	for (auto& t: workers) {
+		t.join();
+	}
+	for (auto& job: jobs) {
+		if (job.pipeline != nullptr && job.pipeline->metal_compute != nullptr) {
+			m_compute_pipelines.emplace(job.program.id, std::move(job.pipeline));
+		}
+	}
+	CheckpointDriverCache();
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                    std::chrono::steady_clock::now() - t0)
+	                    .count();
+	if (ms >= 250) {
+		LOGF("PrewarmCS: parallel compiled %zu compute pipelines (%zu workers) in %" PRId64 " ms\n",
+		     jobs.size(), worker_count, static_cast<int64_t>(ms));
+	}
+#else
+	static_cast<void>(requests);
+#endif
 }
 } // namespace Libs::Graphics

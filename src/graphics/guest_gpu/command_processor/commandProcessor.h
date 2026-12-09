@@ -13,6 +13,8 @@
 namespace Libs::Graphics {
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
+[[nodiscard]] bool TryDecodeCsRegisterValue(HW::CsStageRegisters& cs_regs, uint32_t cmd_offset,
+                                            uint32_t value);
 
 enum class Pm4ProcessResult { Complete, Blocked };
 
@@ -31,15 +33,20 @@ struct IndirectDrawRegisters {
 
 class Pm4Execution {
 public:
-	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
-
-private:
-	friend class CommandProcessor;
-
 	struct BufferCursor {
 		std::span<const uint32_t> commands;
 		uint32_t                  offset_dw = 0;
 	};
+
+	[[nodiscard]] bool                             MadeProgress() const noexcept {
+		return m_made_progress;
+	}
+	[[nodiscard]] const std::vector<BufferCursor>& BufferStack() const noexcept {
+		return m_buffer_stack;
+	}
+
+private:
+	friend class CommandProcessor;
 
 	std::vector<BufferCursor> m_buffer_stack;
 	std::span<const uint32_t> m_next_buffer;

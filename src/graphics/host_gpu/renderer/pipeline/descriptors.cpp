@@ -30,6 +30,10 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalHandles.h"
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +55,53 @@ namespace Libs::Graphics {
 namespace {
 
 using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
+
+#if defined(__APPLE__)
+// Allocates and encodes one Metal stage's Tier 2 argument buffer (including spvBufferSizeConstants
+// when OpArrayLength is used) and declares resource residency for the command encoder.
+template <typename Stage, typename ArgLenFn, typename EncodeFn, typename BindArgFn,
+          typename UseResFn>
+void BindMetalStageResources(MetalCommandSession& session, void* metal_device, const Stage& stage,
+                             const char* stage_label,
+                             std::vector<MetalArgumentBufferItem>& arg_items_scratch,
+                             ArgLenFn&& arg_len_fn, EncodeFn&& encode_fn, BindArgFn&& bind_arg_fn,
+                             UseResFn&& use_res_fn) {
+	void* size_mtl_buf = nullptr;
+	if (stage.shader->uses_argument_buffer) {
+		const uint64_t arg_len = arg_len_fn(stage.shader->argument_buffer_slot);
+		if (arg_len > 0) {
+			arg_items_scratch.assign(stage.items.begin(), stage.items.end());
+			if (stage.shader->uses_buffer_size_buffer && !stage.buffer_sizes.empty()) {
+				const uint64_t size_bytes  = stage.buffer_sizes.size() * sizeof(uint32_t);
+				uint64_t       size_offset = 0;
+				void*          size_cpu    = nullptr;
+				EXIT_IF(!session.AllocateArgumentSlice(metal_device, size_bytes, size_mtl_buf,
+				                                       size_offset, &size_cpu));
+				EXIT_IF(size_cpu == nullptr);
+				std::memcpy(size_cpu, stage.buffer_sizes.data(), size_bytes);
+				arg_items_scratch.push_back({MetalArgumentBufferItem::Type::Buffer,
+				                             stage.shader->buffer_size_arg_id, size_mtl_buf,
+				                             size_offset});
+			}
+			void*    arg_mtl_buf = nullptr;
+			uint64_t arg_offset  = 0;
+			EXIT_IF(
+			    !session.AllocateArgumentSlice(metal_device, arg_len, arg_mtl_buf, arg_offset));
+			std::string err;
+			if (!encode_fn(stage.shader->argument_buffer_slot, arg_items_scratch, arg_mtl_buf,
+			               arg_offset, &err)) {
+				EXIT("Metal %s EncodeArgumentBuffer failed: %s\n", stage_label, err.c_str());
+			}
+			bind_arg_fn(arg_mtl_buf, arg_offset, stage.shader->argument_buffer_slot);
+		}
+	}
+	use_res_fn(stage.readonly_resources, false);
+	if (size_mtl_buf != nullptr) {
+		use_res_fn(std::span<void* const>(&size_mtl_buf, 1), false);
+	}
+	use_res_fn(stage.writable_resources, true);
+}
+#endif
 
 } // namespace
 
@@ -971,24 +1022,42 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					const auto& written = writer->buffer_sources[resource.descriptor_index];
 					if (written.size != 0 && ImageRangeOverlaps(address, size,
 					                                          written.address, written.size)) {
-						EXIT("scalar resource reads overlap a shader buffer write\n");
+						// Finite heap-spanning buffers may contain disjoint scalar/SRT tables;
+						// specialization already synced prior GPU writes and future reads re-sync
+						// dirty pages via TryReadBufferBacking.
+						static uint32_t overlap_reports = 0;
+						if (overlap_reports < 8) {
+							overlap_reports++;
+							LOGF("Descriptors: scalar specialization read 0x%016" PRIx64 "+0x%" PRIx64
+							     " overlaps written buffer 0x%016" PRIx64 "+0x%" PRIx64
+							     " (hash=0x%016" PRIx64 ")%s\n",
+							     address, size, written.address, written.size, program.shader_hash,
+							     overlap_reports == 8 ? " (further reports suppressed)" : "");
+						}
 					}
 				}
 			}
 		}
 	}
-	m_descriptor_images.resize(image_descriptor_count);
+	m_descriptor_images.assign(image_descriptor_count, vk::DescriptorImageInfo {});
 	m_descriptor_writes.clear();
 	m_descriptor_writes.reserve(write_count);
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
+#if defined(__APPLE__)
+	std::vector<std::array<size_t, ShaderRecompiler::IR::ImageBindingCount>> metal_stage_image_starts;
+	if (m_context.GetGraphics().use_metal) {
+		metal_stage_image_starts.resize(prepared_bindings.size());
+	}
+	size_t metal_stage_cursor = 0;
+#endif
 
 	for (auto* prepared: prepared_bindings) {
 		const auto& program       = *prepared->runtime->program;
 		auto&       descriptors   = *prepared;
 		const auto  shader_stage  = NativeShaderStage(program.stage);
 		const auto  shader_stages = ShaderPipelineStages(shader_stage);
-		if (descriptors.gds.buffer != nullptr) {
+		if (descriptors.gds.buffer != nullptr && !m_context.GetGraphics().use_metal) {
 			buffer.EndRendering();
 			const auto barrier = MakeGdsDependency(descriptors.gds.buffer);
 			vk_buffer.pipelineBarrier(
@@ -1116,6 +1185,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				m_descriptor_images[start + mip] = MakeImageInfo(texture, mip);
 			}
 		}
+#if defined(__APPLE__)
+		if (m_context.GetGraphics().use_metal) {
+			metal_stage_image_starts[metal_stage_cursor++] = image_starts;
+		}
+#endif
 
 		const auto shader_data_dwords = program.bindings.ShaderDataDwords();
 		EXIT_IF(prepared->shader_data.size() != shader_data_dwords);
@@ -1127,9 +1201,357 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 
 	if (has_push_data) {
+#if defined(__APPLE__)
+		if (!m_context.GetGraphics().use_metal) {
+			vk_buffer.pushConstants(pipeline.pipeline_layout, push_stages, 0, sizeof(push_data),
+			                        push_data.dwords.data());
+		}
+#else
 		vk_buffer.pushConstants(pipeline.pipeline_layout, push_stages, 0, sizeof(push_data),
 		                        push_data.dwords.data());
+#endif
 	}
+
+#if defined(__APPLE__)
+	if (m_context.GetGraphics().use_metal) {
+		m_metal_pending_stages.clear();
+		m_metal_pending_stages.reserve(prepared_bindings.size());
+		m_metal_pending_push_data = push_data;
+		m_metal_has_push_data     = has_push_data;
+
+		for (size_t si = 0; si < prepared_bindings.size(); ++si) {
+			const auto& program     = *prepared_bindings[si]->runtime->program;
+			const auto& descriptors = *prepared_bindings[si];
+			const MetalAbiTranslatedShader* abi = nullptr;
+			if (pipeline_bind_point == vk::PipelineBindPoint::eCompute) {
+				abi = pipeline.metal_cs;
+			} else if (program.stage == ShaderType::Pixel) {
+				abi = pipeline.metal_fs;
+			} else {
+				abi = pipeline.metal_vs;
+			}
+			EXIT_IF(abi == nullptr);
+			MetalPendingStage stage {};
+			stage.shader = abi;
+			if (abi->uses_buffer_size_buffer && abi->buffer_size_count > 0) {
+				stage.buffer_sizes.assign(abi->buffer_size_count, 0u);
+			}
+			const auto record_buffer_size = [&](uint32_t slot, uint64_t buf_len, uint64_t offset,
+			                                    uint64_t range) {
+				if (slot >= stage.buffer_sizes.size()) {
+					return;
+				}
+				const uint64_t remaining = buf_len > offset ? buf_len - offset : 0ull;
+				const uint64_t byte_len =
+				    (range == VK_WHOLE_SIZE) ? remaining : std::min<uint64_t>(range, remaining);
+				stage.buffer_sizes[slot] =
+				    static_cast<uint32_t>(std::min<uint64_t>(byte_len, UINT32_MAX));
+			};
+			const auto& img_starts = metal_stage_image_starts[si];
+
+			for (const auto& b: abi->bindings) {
+				const uint32_t local_u32 =
+				    b.binding % static_cast<uint32_t>(BindingKind::Count);
+				const auto kind = static_cast<BindingKind>(local_u32);
+				const auto push_res = [&](void* mtl_res) {
+					if (b.is_writable) {
+						stage.writable_resources.push_back(mtl_res);
+					} else {
+						stage.readonly_resources.push_back(mtl_res);
+					}
+				};
+				if (kind == BindingKind::Buffers) {
+					const uint32_t n = std::min<uint32_t>(
+					    b.count, static_cast<uint32_t>(descriptors.buffers.size()));
+					for (uint32_t j = 0; j < n; ++j) {
+						const auto& view = descriptors.buffers[j];
+						EXIT_IF(view.buffer == nullptr);
+						auto* mtl_buf = ToMetalBuffer(view.buffer);
+						EXIT_IF(mtl_buf == nullptr);
+						stage.items.push_back({MetalArgumentBufferItem::Type::Buffer,
+						                       b.msl_index + j, mtl_buf->NativeHandle(),
+						                       view.offset});
+						record_buffer_size(b.msl_index + j, mtl_buf->Size(), view.offset,
+						                   view.range);
+						push_res(mtl_buf->NativeHandle());
+					}
+				} else if (ShaderRecompiler::IR::ImageBindingResourceClass(kind) !=
+				           ShaderRecompiler::IR::ImageResourceClass::None) {
+					const size_t img_base =
+					    img_starts[ShaderRecompiler::IR::ImageBindingIndex(kind)];
+					for (uint32_t j = 0; j < b.count && img_base + j < m_descriptor_images.size();
+					     ++j) {
+						const auto view = m_descriptor_images[img_base + j].imageView;
+						if (view == nullptr) {
+							continue;
+						}
+						auto* mtl_tex = ToMetalTextureView(view);
+						EXIT_IF(mtl_tex == nullptr);
+						stage.items.push_back({MetalArgumentBufferItem::Type::Texture,
+						                       b.msl_index + j, mtl_tex->NativeHandle(), 0});
+						push_res(mtl_tex->NativeHandle());
+					}
+				} else if (kind == BindingKind::Samplers) {
+					const uint32_t n = std::min<uint32_t>(
+					    b.count, static_cast<uint32_t>(descriptors.samplers.size()));
+					for (uint32_t j = 0; j < n; ++j) {
+						EXIT_IF(descriptors.samplers[j] == nullptr);
+						auto* mtl_samp = ToMetalSampler(descriptors.samplers[j]);
+						EXIT_IF(mtl_samp == nullptr);
+						stage.items.push_back({MetalArgumentBufferItem::Type::Sampler,
+						                       b.msl_index + j, mtl_samp->NativeHandle(), 0});
+					}
+				} else {
+					const vk::DescriptorBufferInfo* view = &descriptors.gds;
+					auto& cache = m_context.GetBufferCache();
+					vk::DescriptorBufferInfo bda_or_fault {};
+					if (kind == BindingKind::BdaPagetable) {
+						const auto* buf = cache.GetBdaPageTableBuffer();
+						bda_or_fault    = {buf->Handle(), 0, buf->Size()};
+						view            = &bda_or_fault;
+					} else if (kind == BindingKind::FaultBuffer) {
+						const auto* buf = cache.GetFaultBuffer();
+						bda_or_fault    = {buf->Handle(), 0, buf->Size()};
+						view            = &bda_or_fault;
+					} else if (kind == BindingKind::FlattenedSrt) {
+						view = &descriptors.flattened_srt;
+					} else if (kind == BindingKind::ShaderData) {
+						view = &descriptors.shader_data_buffer;
+					} else if (kind == BindingKind::SharedMemory) {
+						view = &descriptors.shared_memory;
+					}
+					EXIT_IF(view->buffer == nullptr);
+					auto* mtl_buf = ToMetalBuffer(view->buffer);
+					EXIT_IF(mtl_buf == nullptr);
+					stage.items.push_back({MetalArgumentBufferItem::Type::Buffer, b.msl_index,
+					                       mtl_buf->NativeHandle(), view->offset});
+					record_buffer_size(b.msl_index, mtl_buf->Size(), view->offset, view->range);
+					push_res(mtl_buf->NativeHandle());
+				}
+			}
+			m_metal_pending_stages.push_back(std::move(stage));
+		}
+
+		if (pipeline_bind_point == vk::PipelineBindPoint::eCompute) {
+			const auto& cs_prog     = *m_metal_pending_stages[0].shader;
+			const auto* cs_desc     = prepared_bindings[0];
+			const auto& cs_rt_prog  = *cs_desc->runtime->program;
+			struct RecentCsBuf {
+				uint64_t addr = 0;
+				uint64_t size = 0;
+				bool     written = false;
+			};
+			struct RecentCsDispatch {
+				uint64_t                 seq = 0;
+				uint64_t                 hash = 0;
+				std::array<uint32_t, 4>  user_data {};
+				std::array<uint32_t, 4>  flat_srt {};
+				std::vector<RecentCsBuf> bufs;
+			};
+			static std::array<RecentCsDispatch, 64> g_recent_cs {};
+			static uint64_t                         g_recent_cs_seq = 0;
+			{
+				auto& rec = g_recent_cs[g_recent_cs_seq % g_recent_cs.size()];
+				rec.seq   = ++g_recent_cs_seq;
+				rec.hash  = cs_rt_prog.shader_hash;
+				const auto& rsnap = *cs_desc->runtime->resources;
+				for (size_t k = 0; k < 4u; ++k) {
+					rec.user_data[k] = k < rsnap.user_data.size() ? rsnap.user_data[k] : 0u;
+					rec.flat_srt[k]  = k < rsnap.flattened_srt.size() ? rsnap.flattened_srt[k] : 0u;
+				}
+				rec.bufs.resize(cs_desc->buffers.size());
+				for (size_t k = 0; k < cs_desc->buffers.size(); ++k) {
+					const auto src_a = k < cs_desc->buffer_sources.size() ? cs_desc->buffer_sources[k].address : 0ull;
+					const auto src_s = k < cs_desc->buffer_sources.size() ? cs_desc->buffer_sources[k].size : 0ull;
+					bool wr = false;
+					for (const auto& br : cs_rt_prog.info.buffers) {
+						if (br.descriptor_index == k) {
+							wr = br.written;
+							break;
+						}
+					}
+					rec.bufs[k] = {src_a, src_s, wr};
+				}
+			}
+			if (cs_rt_prog.shader_hash == 0x3aa85d196974952bull ||
+			    cs_rt_prog.shader_hash == 0x54813e27cf34564eull) {
+				const auto& snap = *cs_desc->runtime->resources;
+				const uint64_t srt_addr =
+				    (snap.user_data.size() >= 2u)
+				        ? (((uint64_t {snap.user_data[1]} & 0xffffull) << 32u) |
+				           (snap.user_data[0] & ~1u))
+				        : 0ull;
+				LOGF("[cs-%04llx-diag] user_data(%zu): s0=0x%08x s1=0x%08x flat_srt(%zu)=[",
+				     static_cast<unsigned long long>(cs_rt_prog.shader_hash >> 48u),
+				     snap.user_data.size(), snap.user_data.size() > 0 ? snap.user_data[0] : 0u,
+				     snap.user_data.size() > 1 ? snap.user_data[1] : 0u,
+				     snap.flattened_srt.size());
+				for (size_t k = 0; k < std::min<size_t>(snap.flattened_srt.size(), 8); ++k) {
+					LOGF("%s0x%08x", k ? "," : "", snap.flattened_srt[k]);
+				}
+				LOGF("] srt_mem@0x%" PRIx64 "=[", srt_addr);
+				if (srt_addr >= 0x1000 &&
+				    Libs::LibKernel::Memory::TryClampRangeSize(srt_addr, 96) >= 96) {
+					for (uint32_t w = 0; w < 24u; ++w) {
+						uint32_t sw = 0;
+						std::memcpy(&sw, reinterpret_cast<const void*>(srt_addr + w * 4u), 4);
+						LOGF("%s%08x", w ? " " : "", sw);
+					}
+				}
+				LOGF("] shader_data(%zu)=[", cs_desc->shader_data.size());
+				for (size_t k = 0; k < cs_desc->shader_data.size(); ++k) {
+					LOGF("%s0x%08x", k ? "," : "", cs_desc->shader_data[k]);
+				}
+				LOGF("]\n");
+				const uint32_t mem_off_dw = cs_rt_prog.bindings.memory_offset_dword;
+				for (size_t j = 0; j < cs_desc->buffers.size(); ++j) {
+					const auto  raw_d  = j < snap.buffers.size()
+					                         ? DecodeNativeDescriptor<ShaderBufferResource>(snap.buffers[j])
+					                         : ShaderBufferResource {};
+					const auto& src    = j < cs_desc->buffer_sources.size()
+					                         ? cs_desc->buffer_sources[j]
+					                         : PreparedBindings::BufferSource {};
+					const auto& view   = cs_desc->buffers[j];
+					auto*       mbuf   = view.buffer != nullptr ? ToMetalBuffer(view.buffer) : nullptr;
+					const uint32_t adj = (cs_desc->shader_data[mem_off_dw + j / 4u] >> ((j % 4u) * 8u)) & 0xffu;
+					const uint32_t bsz = j < m_metal_pending_stages[0].buffer_sizes.size()
+					                         ? m_metal_pending_stages[0].buffer_sizes[j]
+					                         : 0u;
+					LOGF("  buf[%zu]: raw=[%08x %08x %08x %08x] base=0x%016" PRIx64 " stride=%u num=%u sz=0x%" PRIx64
+					     " | src=(addr=0x%016" PRIx64 ",sz=0x%" PRIx64 ") view=(off=0x%" PRIx64 ",rng=0x%" PRIx64
+					     ",mbuf_sz=0x%" PRIx64 ",mapped=%p,adj=%u,bsz=0x%x)\n",
+					     j, raw_d.fields[0], raw_d.fields[1], raw_d.fields[2], raw_d.fields[3],
+					     raw_d.Base48(), raw_d.Stride(), raw_d.NumRecords(), raw_d.GetSize(),
+					     src.address, src.size, view.offset, view.range,
+					     mbuf != nullptr ? mbuf->Size() : 0ull,
+					     mbuf != nullptr ? static_cast<void*>(mbuf->Mapped()) : nullptr, adj, bsz);
+					if (mbuf != nullptr && mbuf->Mapped() != nullptr && j < cs_desc->buffers.size()) {
+						const uint8_t* p_mtl_bytes = mbuf->Mapped() + view.offset + adj;
+						const uint64_t avail_bytes =
+						    mbuf->Size() > view.offset + adj ? mbuf->Size() - (view.offset + adj) : 0ull;
+						const uint32_t words = static_cast<uint32_t>(std::min<uint64_t>(avail_bytes / 4u, 16u));
+						LOGF("    mtl_words:");
+						for (uint32_t w = 0; w < words; ++w) {
+							uint32_t val = 0;
+							std::memcpy(&val, p_mtl_bytes + w * 4u, 4);
+							LOGF(" %08x", val);
+						}
+						LOGF("\n");
+						if (src.address != 0 && src.size >= 4 &&
+						    Libs::LibKernel::Memory::TryClampRangeSize(src.address, 64) >= 4) {
+							const uint64_t g_avail =
+							    Libs::LibKernel::Memory::TryClampRangeSize(src.address, 64);
+							const uint32_t g_words = static_cast<uint32_t>(std::min<uint64_t>(g_avail / 4u, 16u));
+							LOGF("    gst_words:");
+							for (uint32_t w = 0; w < g_words; ++w) {
+								uint32_t val = 0;
+								std::memcpy(&val, reinterpret_cast<const void*>(src.address + w * 4u), 4);
+								LOGF(" %08x", val);
+							}
+							LOGF("\n");
+						}
+						if (cs_rt_prog.shader_hash == 0x3aa85d196974952bull && j == 4) {
+							const uint32_t limit_idx = bsz / 4u;
+							const uint32_t n_threads =
+							    snap.flattened_srt.size() > 2 ? std::min<uint32_t>(snap.flattened_srt[2], 4096u) : 0u;
+							uint32_t cycles = 0;
+							uint32_t max_steps = 0;
+							for (uint32_t lane = 1; lane < n_threads; ++lane) {
+								uint32_t cur = lane;
+								uint32_t step = 0;
+								while (cur != 0 && step < 2048u) {
+									const uint32_t idx = (cur * 4u + adj) >> 2u;
+									if (idx >= limit_idx || idx * 4u + 4u > (mbuf->Size() - view.offset)) {
+										cur = 0;
+										break;
+									}
+									uint32_t word = 0;
+									std::memcpy(&word, mbuf->Mapped() + view.offset + idx * 4u, 4);
+									cur = (word >> 3u) & 0x7ffffffu;
+									++step;
+								}
+								max_steps = std::max(max_steps, step);
+								if (step >= 2048u) {
+									if (cycles < 4u) {
+										LOGF("    CYCLE lane=%u cur=%u path=[", lane, cur);
+										uint32_t trace_c = lane;
+										for (int s = 0; s < 12 && trace_c != 0; ++s) {
+											const uint32_t idx = (trace_c * 4u + adj) >> 2u;
+											if (idx >= limit_idx) break;
+											uint32_t w2 = 0;
+											std::memcpy(&w2, mbuf->Mapped() + view.offset + idx * 4u, 4);
+											uint32_t nxt = (w2 >> 3u) & 0x7ffffffu;
+											LOGF("%s%u(0x%08x->%u)", s ? "," : "", trace_c, w2, nxt);
+											trace_c = nxt;
+										}
+										LOGF("]\n");
+									}
+									++cycles;
+								}
+							}
+							LOGF("    walk_summary: n_threads=%u limit_idx=%u max_steps=%u cycles=%u\n",
+							     n_threads, limit_idx, max_steps, cycles);
+							if (cycles > 0u) {
+								const uint64_t b4_a = cs_desc->buffer_sources[4].address;
+								const uint64_t b4_e = b4_a + cs_desc->buffer_sources[4].size;
+								LOGF("    [cs-3aa8-writers] matching target [0x%016" PRIx64 "..0x%016" PRIx64 "):\n",
+								     b4_a, b4_e);
+								for (size_t r = 0; r < g_recent_cs.size(); ++r) {
+									const auto& rec = g_recent_cs[(g_recent_cs_seq + r) % g_recent_cs.size()];
+									if (rec.seq == 0) continue;
+									bool overlap = false;
+									for (const auto& b : rec.bufs) {
+										if (b.size != 0 && b.addr < b4_e && b.addr + b.size > b4_a) overlap = true;
+									}
+									if (!overlap && g_recent_cs_seq - rec.seq > 16u) continue;
+									LOGF("      seq=%" PRIu64 " hash=0x%016" PRIx64 " ud=[0x%x,0x%x] srt=[0x%x,0x%x,0x%x]",
+									     rec.seq, rec.hash, rec.user_data[0], rec.user_data[1],
+									     rec.flat_srt[0], rec.flat_srt[1], rec.flat_srt[2]);
+									for (size_t bi = 0; bi < rec.bufs.size(); ++bi) {
+										LOGF(" b%zu%s=0x%" PRIx64 "+0x%" PRIx64, bi,
+										     rec.bufs[bi].written ? "(W)" : "(R)",
+										     rec.bufs[bi].addr, rec.bufs[bi].size);
+									}
+									LOGF("\n");
+								}
+							}
+						}
+					}
+				}
+			}
+			auto* session = buffer.MetalSession();
+			EXIT_IF(session == nullptr || pipeline.metal_compute == nullptr ||
+			        m_metal_pending_stages.size() != 1);
+			const auto& stage = m_metal_pending_stages[0];
+			session->SetComputePipeline(*pipeline.metal_compute);
+			BindMetalStageResources(
+			    *session, m_context.GetGraphics().metal_device, stage, "compute",
+			    m_metal_arg_items_scratch,
+			    [&](uint32_t slot) { return pipeline.metal_compute->ArgumentBufferLength(slot); },
+			    [&](uint32_t slot, std::span<const MetalArgumentBufferItem> items, void* arg_buf,
+			        uint64_t arg_off, std::string* err) {
+				    return pipeline.metal_compute->EncodeArgumentBuffer(slot, items, arg_buf,
+				                                                        arg_off, nullptr, err);
+			    },
+			    [&](void* arg_buf, uint64_t arg_off, uint32_t slot) {
+				    session->SetComputeBuffer(arg_buf, arg_off, slot);
+			    },
+			    [&](std::span<void* const> res, bool writable) {
+				    session->UseComputeResources(res, writable);
+			    });
+			if (has_push_data && stage.shader->uses_push_constants) {
+				session->SetComputeBytes(m_metal_pending_push_data.dwords.data(),
+				                         sizeof(m_metal_pending_push_data),
+				                         stage.shader->push_constant_slot);
+			}
+			if (stage.shader->uses_physical_storage_buffer) {
+				m_context.GetBufferCache().CollectMetalBdaResources(m_metal_bda_scratch);
+				session->UseComputeResources(m_metal_bda_scratch, true);
+			}
+		}
+		return;
+	}
+#endif
 
 	if (!m_descriptor_writes.empty()) {
 		EXIT_IF(pipeline.descriptor_set_layout == nullptr);
@@ -1150,5 +1572,86 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 }
+
+#if defined(__APPLE__)
+void RenderExecutor::UpdateMetalGraphicsPushDrawData(std::span<const uint32_t> draw_dwords) {
+	if (draw_dwords.empty()) {
+		return;
+	}
+	EXIT_IF(draw_dwords.size() > m_metal_pending_push_data.dwords.size());
+	std::copy(draw_dwords.begin(), draw_dwords.end(), m_metal_pending_push_data.dwords.begin());
+	m_metal_has_push_data = true;
+}
+
+void RenderExecutor::CommitMetalGraphicsBindings(CommandBuffer&                  buffer,
+                                                 const PipelineCache::Pipeline&  pipeline,
+                                                 MetalCommandSession&            session) {
+	static_cast<void>(buffer);
+	EXIT_IF(pipeline.metal_render == nullptr);
+	bool vs_uses_bda = false;
+	bool ms_uses_bda = false;
+	bool fs_uses_bda = false;
+	for (const auto& stage: m_metal_pending_stages) {
+		const bool  is_frag     = (stage.shader->stage == MetalShaderStage::Fragment);
+		const bool  is_mesh     = (stage.shader->stage == MetalShaderStage::Mesh);
+		const bool  is_vert     = (!is_frag && !is_mesh);
+		const char* stage_label = is_frag ? "graphics FS" : (is_mesh ? "graphics MS" : "graphics VS");
+		BindMetalStageResources(
+		    session, m_context.GetGraphics().metal_device, stage, stage_label,
+		    m_metal_arg_items_scratch,
+		    [&](uint32_t slot) {
+			    return pipeline.metal_render->ArgumentBufferLength(is_frag, slot);
+		    },
+		    [&](uint32_t slot, std::span<const MetalArgumentBufferItem> items, void* arg_buf,
+		        uint64_t arg_off, std::string* err) {
+			    return pipeline.metal_render->EncodeArgumentBuffer(is_frag, slot, items, arg_buf,
+			                                                       arg_off, nullptr, err);
+		    },
+		    [&](void* arg_buf, uint64_t arg_off, uint32_t slot) {
+			    if (is_frag) {
+				    session.SetFragmentBuffer(arg_buf, arg_off, slot);
+			    } else if (is_mesh) {
+				    session.SetMeshBuffer(arg_buf, arg_off, slot);
+			    } else {
+				    session.SetVertexBuffer(arg_buf, arg_off, slot);
+			    }
+		    },
+		    [&](std::span<void* const> res, bool writable) {
+			    session.UseRenderResources(res, writable, is_vert, is_frag, is_mesh);
+		    });
+		if (stage.shader->uses_physical_storage_buffer) {
+			if (is_frag) {
+				fs_uses_bda = true;
+			} else if (is_mesh) {
+				ms_uses_bda = true;
+			} else {
+				vs_uses_bda = true;
+			}
+		}
+	}
+	if (vs_uses_bda || ms_uses_bda || fs_uses_bda) {
+		m_context.GetBufferCache().CollectMetalBdaResources(m_metal_bda_scratch);
+		session.UseRenderResources(m_metal_bda_scratch, true, vs_uses_bda, fs_uses_bda, ms_uses_bda);
+	}
+	if (m_metal_has_push_data) {
+		if (pipeline.metal_vs != nullptr && pipeline.metal_vs->uses_push_constants) {
+			if (pipeline.metal_vs->stage == MetalShaderStage::Mesh) {
+				session.SetMeshBytes(m_metal_pending_push_data.dwords.data(),
+				                     sizeof(m_metal_pending_push_data),
+				                     pipeline.metal_vs->push_constant_slot);
+			} else {
+				session.SetVertexBytes(m_metal_pending_push_data.dwords.data(),
+				                       sizeof(m_metal_pending_push_data),
+				                       pipeline.metal_vs->push_constant_slot);
+			}
+		}
+		if (pipeline.metal_fs != nullptr && pipeline.metal_fs->uses_push_constants) {
+			session.SetFragmentBytes(m_metal_pending_push_data.dwords.data(),
+			                         sizeof(m_metal_pending_push_data),
+			                         pipeline.metal_fs->push_constant_slot);
+		}
+	}
+}
+#endif
 
 } // namespace Libs::Graphics

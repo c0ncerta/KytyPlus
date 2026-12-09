@@ -84,6 +84,9 @@ public:
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size) {
 		m_memory_tracker.QueueBdaSync(vaddr, size);
 	}
+#if defined(__APPLE__)
+	void               CollectMetalBdaResources(std::vector<void*>& out_handles) const;
+#endif
 	void               RunGarbageCollector();
 
 private:

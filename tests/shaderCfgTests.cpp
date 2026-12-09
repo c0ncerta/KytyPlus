@@ -26,8 +26,16 @@
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
+#include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalContext.h"
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalRuntime.h"
+#include "graphics/metal/metalShaderAbi.h"
+#include "graphics/metal/metalShaderTranslator.h"
+#endif
 #include "libs/agc.h"
 #include "spirv-tools/libspirv.hpp"
 #include "xxhash.h"
@@ -35,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -3855,6 +3864,258 @@ void TestVop2SdwaMulI24Destination() {
     Check(decoded.opcode == Opcode::UNSUPPORTED && decoded.word_count == 2,
           "V_MUL_I32_I24 SDWA accepted reserved selectors or float modifiers");
   }
+
+  // Captured GTA VI MS 0xd81155ec77917ec4 V_ADDC_U32 with SDWA low-word dest.
+  const uint32_t addc_sdwa[] = {0x50060af9u, 0x06861480u, EncodeSopp(0x01)};
+  Instruction addc_decoded;
+  DecodeInstruction(addc_sdwa, 0, addc_decoded);
+  Check(addc_decoded.opcode == Opcode::V_ADDC_U32 &&
+            addc_decoded.word_count == 2 &&
+            addc_decoded.dst.kind == OperandKind::Vgpr &&
+            addc_decoded.dst.reg == 3u && addc_decoded.dst.sdwa_sel == 4u &&
+            addc_decoded.dst.sdwa_dst_unused == 2u &&
+            addc_decoded.dst.explicit_sdwa_dst &&
+            addc_decoded.src0.kind == OperandKind::IntegerInlineConstant &&
+            addc_decoded.src0.value == 0u && addc_decoded.src0.sdwa_sel == 6u &&
+            addc_decoded.src1.kind == OperandKind::Vgpr &&
+            addc_decoded.src1.reg == 5u && addc_decoded.src1.sdwa_sel == 6u &&
+            !addc_decoded.src1.sdwa_sext,
+        "captured V_ADDC_U32 SDWA metadata is incorrect");
+  auto compute_options = MakeCompileOptions(ShaderType::Compute);
+  auto addc_result = RecompileForTest(addc_sdwa, compute_options);
+  CheckSpirvBinaryValidates(addc_result.spirv);
+}
+
+void TestVop3F16InterpolationAndMetalSplit() {
+  using namespace ShaderRecompiler::Decoder;
+  const uint32_t shader[] = {
+      0xd7420008u,
+      0x00020105u, // V_INTERP_P1LL_F16 v8, v0, attr5.x [attr_word=1]
+      0xd75a4008u,
+      0x04220105u, // V_INTERP_P2_F16 v8.hi, v0, attr5.x [attr_word=1], v8
+      EncodeExp0(0x00, 0xf),
+      EncodeExp1(8, 8, 8, 8),
+      EncodeSopp(0x01),
+  };
+
+  Instruction p1ll{};
+  DecodeInstruction(shader, 0, p1ll);
+  Check(p1ll.opcode == Opcode::V_INTERP_P1LL_F16 && p1ll.word_count == 2u &&
+            p1ll.dst.kind == OperandKind::Vgpr && p1ll.dst.reg == 8u &&
+            p1ll.src0.kind == OperandKind::Vgpr && p1ll.src0.reg == 0u &&
+            p1ll.src1.value == 5u && p1ll.src1.op_sel &&
+            p1ll.src2.value == 0u && p1ll.src_count == 3u,
+        "captured V_INTERP_P1LL_F16 decode is incorrect");
+
+  Instruction p2{};
+  DecodeInstruction(shader, 2, p2);
+  Check(p2.opcode == Opcode::V_INTERP_P2_F16 && p2.word_count == 2u &&
+            p2.dst.kind == OperandKind::Vgpr && p2.dst.reg == 8u &&
+            p2.dst.sdwa_sel == 5u && p2.src0.kind == OperandKind::Vgpr &&
+            p2.src0.reg == 0u && p2.src1.value == 5u && p2.src1.op_sel &&
+            p2.src2.value == 0u && p2.src3.kind == OperandKind::Vgpr &&
+            p2.src3.reg == 8u && p2.src_count == 4u,
+        "V_INTERP_P2_F16 decode is incorrect");
+
+  const uint32_t p1lv_words[2] = {0xd7430009u, 0x041e0282u};
+  Instruction p1lv{};
+  DecodeInstruction(p1lv_words, 0, p1lv);
+  Check(p1lv.opcode == Opcode::V_INTERP_P1LV_F16 && p1lv.word_count == 2u &&
+            p1lv.dst.reg == 9u && p1lv.src0.kind == OperandKind::Vgpr &&
+            p1lv.src0.reg == 1u && p1lv.src1.value == 2u && !p1lv.src1.op_sel &&
+            p1lv.src2.value == 2u && p1lv.src3.kind == OperandKind::Vgpr &&
+            p1lv.src3.reg == 7u && p1lv.src_count == 4u,
+        "V_INTERP_P1LV_F16 decode is incorrect");
+
+  ShaderPixelInputInfo f16_ps_info{};
+  f16_ps_info.input_num = 6;
+  SetIdentityInterpolatorSettings(&f16_ps_info);
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.input_info.pixel = &f16_ps_info;
+  auto f16_result = RecompileForTest(shader, options);
+  CheckSpirvBinaryValidates(f16_result.spirv);
+
+#if defined(__APPLE__)
+  const uint32_t mixed_shader[] = {
+      EncodeVintrp(0, 12, 0, 3, 0),
+      EncodeVintrp(1, 12, 0, 3, 0),
+      EncodeVintrp(2, 13, 0, 3, 2),
+      EncodeVop2(0x03, 14, 12 + 256, 13),
+      EncodeExp0(0x00, 0x1),
+      EncodeExp1(14, 0, 0, 0),
+      0xbf810000u,
+  };
+  ShaderPixelInputInfo mixed_ps_info{};
+  mixed_ps_info.input_num = 1;
+  auto split_options = MakeCompileOptions(ShaderType::Pixel);
+  split_options.input_info.pixel = &mixed_ps_info;
+  split_options.split_per_vertex_inputs = true;
+  auto split_mixed = RecompileForTest(mixed_shader, split_options);
+  Check(!SpirvHasDecorationValueWithDecoration(split_mixed.spirv, 30u, 0u, 5285u),
+        "split per-vertex Metal lowering still emitted PerVertexKHR");
+  Check(CollectMetalFlatAliasLocationMask(split_mixed.spirv) == 1u,
+        "CollectMetalFlatAliasLocationMask did not detect sentinel location");
+  CheckSpirvBinaryValidates(split_mixed.spirv);
+
+  const uint32_t producer_vs[] = {
+      EncodeVop1(0x01, 0, 128),
+      EncodeExp0(0x0c, 0xf, false),
+      EncodeExp1(0, 0, 0, 0),
+      EncodeExp0(0x20, 0xf, true),
+      EncodeExp1(0, 0, 0, 0),
+      EncodeSopp(0x01),
+  };
+  ShaderVertexInputInfo split_vs_info{};
+  auto vs_options = MakeCompileOptions(ShaderType::Vertex);
+  vs_options.input_info.vertex = &split_vs_info;
+  vs_options.split_per_vertex_inputs = true;
+  auto vs_result = RecompileForTest(producer_vs, vs_options);
+  std::vector<uint32_t> patched_vs;
+  std::vector<uint32_t> patched_ps;
+  Check(PatchMetalFlatAliasStageIo(vs_result.spirv, split_mixed.spirv, patched_vs, patched_ps),
+        "PatchMetalFlatAliasStageIo did not patch split pixel input");
+  Check(CollectMetalFlatAliasLocationMask(patched_ps) == 0u,
+        "PatchMetalFlatAliasStageIo left sentinel location behind");
+  CheckSpirvBinaryValidates(patched_vs);
+  CheckSpirvBinaryValidates(patched_ps);
+#endif
+}
+
+void TestPackedF16HalfInterpolationVulkanAndMetal() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::Decoder;
+  // Decode and lower both attr_word=0 and attr_word=1 across distinct channels.
+  const uint32_t ps_code[] = {
+      0xd7420008u, 0x00020105u, // V_INTERP_P1LL_F16 v8, v0, attr5.x [attr_word=1]
+      0xd75a4008u, 0x04220105u, // V_INTERP_P2_F16 v8.hi, v0, attr5.x [attr_word=1], v8
+      0xd7420009u, 0x00020005u, // V_INTERP_P1LL_F16 v9, v0, attr5.x [attr_word=0]
+      0xd75a0009u, 0x04260005u, // V_INTERP_P2_F16 v9.lo, v0, attr5.x [attr_word=0], v9
+      0xd742000au, 0x00020142u, // V_INTERP_P1LL_F16 v10, v0, attr2.y [attr_word=1]
+      0xd75a000au, 0x042a0142u, // V_INTERP_P2_F16 v10.lo, v0, attr2.y [attr_word=1], v10
+      EncodeExp0(0x00, 0xf), EncodeExp1(9, 8, 10, 10),
+      EncodeSopp(0x01),
+  };
+
+  ShaderPixelInputInfo ps_info{};
+  ps_info.input_num = 6;
+  SetIdentityInterpolatorSettings(&ps_info);
+  ps_info.interpolator_settings[5] = 0x03080005u; // smooth FP16_INTERP_MODE at attr 5
+
+  // 1. Check IR opcode emission differentiates attr_word=0 vs attr_word=1.
+  auto vk_opts = MakeCompileOptions(ShaderType::Pixel);
+  vk_opts.input_info.pixel = &ps_info;
+  auto vk_res = RecompileForTest(ps_code, vk_opts);
+
+  uint32_t seen_5_lo = 0, seen_5_hi = 0, seen_2_hi = 0;
+  for (const auto *block : vk_res.program.blocks) {
+    for (const auto &inst : *block) {
+      if (inst.GetOpcode() != IR::ValueOpcode::GetAttributeHalf) {
+        continue;
+      }
+      const auto attr = inst.Arg(0).U32();
+      const auto chan = inst.Arg(1).U32();
+      const auto half = inst.Arg(2).U32();
+      if (attr == 5u && chan == 0u && half == 0u) seen_5_lo++;
+      if (attr == 5u && chan == 0u && half == 1u) seen_5_hi++;
+      if (attr == 2u && chan == 1u && half == 1u) seen_2_hi++;
+    }
+  }
+  Check(seen_5_lo == 1u && seen_5_hi == 1u && seen_2_hi == 1u,
+        "GetAttributeHalf IR did not preserve attr/channel/attr_word");
+  Check(SpirvHasDecorationValueWithDecoration(vk_res.spirv, 30u, 5u, 5285u),
+        "Vulkan smooth GetAttributeHalf did not emit PerVertexKHR");
+  Check(SpirvHasDecorationValueWithDecoration(vk_res.spirv, 30u, 2u, 5285u),
+        "Vulkan smooth GetAttributeHalf did not emit PerVertexKHR for attr 2");
+  Check(SpirvHasDecorationValue(vk_res.spirv, 11u, 5286u),
+        "Vulkan smooth GetAttributeHalf did not request gl_BaryCoordKHR");
+  CheckSpirvBinaryValidates(vk_res.spirv);
+
+  // 2. Vulkan NoPerspective uses BaryCoordNoPerspKHR.
+  ShaderPixelInputInfo nopersp_ps_info = ps_info;
+  nopersp_ps_info.ps_no_perspective = true;
+  auto nopersp_opts = vk_opts;
+  nopersp_opts.input_info.pixel = &nopersp_ps_info;
+  auto nopersp_res = RecompileForTest(ps_code, nopersp_opts);
+  Check(SpirvHasDecorationValue(nopersp_res.spirv, 11u, 5287u),
+        "Vulkan NoPerspective GetAttributeHalf did not request BaryCoordNoPerspKHR");
+  CheckSpirvBinaryValidates(nopersp_res.spirv);
+
+  // 3. Flat interpolant must not request PerVertexKHR or BaryCoordKHR.
+  ShaderPixelInputInfo flat_ps_info{};
+  flat_ps_info.input_num = 6;
+  SetIdentityInterpolatorSettings(&flat_ps_info);
+  flat_ps_info.interpolator_settings[2] = 0x00000402u;
+  flat_ps_info.interpolator_settings[5] = 0x00000405u;
+  auto flat_opts = vk_opts;
+  flat_opts.input_info.pixel = &flat_ps_info;
+  auto flat_res = RecompileForTest(ps_code, flat_opts);
+  Check(!SpirvHasDecorationValueWithDecoration(flat_res.spirv, 30u, 5u, 5285u),
+        "flat GetAttributeHalf spuriously emitted PerVertexKHR");
+  Check(!SpirvHasDecorationValue(flat_res.spirv, 11u, 5286u),
+        "flat GetAttributeHalf spuriously requested BaryCoordKHR");
+  CheckSpirvBinaryValidates(flat_res.spirv);
+
+#if defined(__APPLE__)
+  // 4. Metal split mode emits 96+loc and/or 128+loc sentinels without BaryCoord or PerVertexKHR.
+  auto metal_opts = vk_opts;
+  metal_opts.split_per_vertex_inputs = true;
+  auto metal_ps = RecompileForTest(ps_code, metal_opts);
+  Check(!SpirvHasDecorationValueWithDecoration(metal_ps.spirv, 30u, 5u, 5285u),
+        "Metal smooth GetAttributeHalf emitted PerVertexKHR");
+  Check(!SpirvHasDecorationValue(metal_ps.spirv, 11u, 5286u),
+        "Metal smooth GetAttributeHalf emitted BaryCoordKHR");
+  Check(!SpirvHasDecorationValue(metal_ps.spirv, 30u, 64u + 5u),
+        "Metal smooth GetAttributeHalf emitted unnecessary _flat copy");
+  Check(!SpirvHasDecorationValue(metal_ps.spirv, 30u, 96u + 2u),
+        "Metal GetAttributeHalf(hi-only) emitted unused _f16lo copy");
+  Check(SpirvHasDecorationValue(metal_ps.spirv, 30u, 128u + 2u),
+        "Metal GetAttributeHalf(hi-only) did not emit _f16hi sentinel");
+  Check(SpirvHasDecorationValue(metal_ps.spirv, 30u, 96u + 5u),
+        "Metal GetAttributeHalf did not emit _f16lo sentinel");
+  Check(SpirvHasDecorationValue(metal_ps.spirv, 30u, 128u + 5u),
+        "Metal GetAttributeHalf did not emit _f16hi sentinel");
+  Check(CollectMetalFlatAliasLocationMask(metal_ps.spirv) == ((1u << 2u) | (1u << 5u)),
+        "CollectMetalFlatAliasLocationMask missed f16 sentinel bits");
+  CheckSpirvBinaryValidates(metal_ps.spirv);
+
+  auto metal_nopersp_opts = nopersp_opts;
+  metal_nopersp_opts.split_per_vertex_inputs = true;
+  auto metal_nopersp_ps = RecompileForTest(ps_code, metal_nopersp_opts);
+  Check(SpirvHasDecorationValueWithDecoration(metal_nopersp_ps.spirv, 30u, 96u + 5u, 13u),
+        "Metal NoPerspective _f16lo sentinel missed NoPerspective decoration");
+  CheckSpirvBinaryValidates(metal_nopersp_ps.spirv);
+
+  // 5. Patch Metal VS + PS pair where VS exports params 2 & 5 (packed f16x2 raw floats).
+  const uint32_t producer_vs[] = {
+      EncodeVop1(0x01, 0, 128),
+      EncodeExp0(0x0c, 0xf, false), EncodeExp1(0, 0, 0, 0),
+      EncodeExp0(0x22, 0xf, false), EncodeExp1(0, 0, 0, 0),
+      EncodeExp0(0x25, 0xf, true),  EncodeExp1(0, 0, 0, 0),
+      EncodeSopp(0x01),
+  };
+  ShaderVertexInputInfo vs_info{};
+  auto vs_opts = MakeCompileOptions(ShaderType::Vertex);
+  vs_opts.input_info.vertex = &vs_info;
+  vs_opts.split_per_vertex_inputs = true;
+  auto vs_res = RecompileForTest(producer_vs, vs_opts);
+
+  std::vector<uint32_t> patched_vs;
+  std::vector<uint32_t> patched_ps;
+  Check(PatchMetalFlatAliasStageIo(vs_res.spirv, metal_ps.spirv, patched_vs, patched_ps),
+        "PatchMetalFlatAliasStageIo failed on packed f16 VS/PS pair");
+  Check(CollectMetalFlatAliasLocationMask(patched_ps) == 0u,
+        "PatchMetalFlatAliasStageIo left f16 sentinel locations behind");
+  CheckSpirvBinaryValidates(patched_vs);
+  CheckSpirvBinaryValidates(patched_ps);
+
+  // 6. Flat Metal GetAttributeHalf skips sentinels altogether.
+  auto metal_flat_opts = flat_opts;
+  metal_flat_opts.split_per_vertex_inputs = true;
+  auto metal_flat_ps = RecompileForTest(ps_code, metal_flat_opts);
+  Check(CollectMetalFlatAliasLocationMask(metal_flat_ps.spirv) == 0u,
+        "Metal flat GetAttributeHalf should not emit split sentinels");
+  CheckSpirvBinaryValidates(metal_flat_ps.spirv);
+#endif
 }
 
 void TestNewShaderRecompilerVop1SdwaNotDestination() {
@@ -5535,6 +5796,380 @@ void TestNewShaderRecompilerImageQueryTranslation() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+void TestIndirectImageQueryAndAtomicSpirv() {
+  using namespace ShaderRecompiler::IR;
+  const auto test_case = [](ValueOpcode opcode, ImageResourceClass resource_class,
+                            Prospero::TextureNumericClass numeric_class, bool atomic,
+                            bool uses_sampler, spv::Op expected_spirv_op,
+                            const char *label) {
+    Program program{};
+    program.stage = ShaderType::Compute;
+    program.wave_size = 32;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto *block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+
+    auto &key = block->AppendNewInst(ValueOpcode::LaneId);
+    auto &image = block->AppendNewInst(
+        ValueOpcode::GetImageResource,
+        {Value(&key), Value(0u), Value(0u), Value(0u),
+         Value(0u), Value(0u), Value(0u), Value(0u)});
+    image.SetFlags<uint32_t>(0u);
+    Value sampler_val{};
+    if (uses_sampler) {
+      auto &sampler = block->AppendNewInst(
+          ValueOpcode::GetSamplerResource,
+          {Value(0u), Value(0u), Value(0u), Value(0u)});
+      sampler.SetFlags<uint32_t>(0u);
+      sampler_val = Value(&sampler);
+    }
+    auto &address = block->AppendNewInst(
+        ValueOpcode::MakeImageAddress,
+        {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+         Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+         Value(0u)});
+    MemoryInfo memory{};
+    memory.kind = ResourceKind::Image;
+    memory.resource = 0;
+    memory.sampler = 0;
+    memory.dmask = atomic ? 0x1u : 0xfu;
+    memory.data_bits = 32u;
+    memory.image_dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+    memory.image_address_components = atomic ? 2u : 3u;
+    program.memory_info.push_back(memory);
+    const MemoryFlags memory_flags{0u, 0x10f0u};
+    uint64_t memory_flag_bits = 0;
+    std::memcpy(&memory_flag_bits, &memory_flags, sizeof(memory_flags));
+
+    Inst *op_inst = nullptr;
+    if (opcode == ValueOpcode::ImageQueryDimensions) {
+      op_inst = &block->AppendNewInst(opcode, {Value(&image), Value(&address)},
+                                      memory_flag_bits);
+    } else if (opcode == ValueOpcode::ImageQueryLod) {
+      op_inst = &block->AppendNewInst(
+          opcode, {Value(&image), sampler_val, Value(&address)}, memory_flag_bits);
+    } else {
+      op_inst = &block->AppendNewInst(
+          opcode, {Value(&image), Value(&address), Value(1u), Value(true)},
+          memory_flag_bits);
+    }
+    Value ref_val = Value(op_inst);
+    if (ref_val.GetType() == Type::U32x4) {
+      ref_val = Value(&block->AppendNewInst(ValueOpcode::CompositeExtractU32x4,
+                                            {ref_val, Value(0u)}));
+    }
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {ref_val});
+
+    program.descriptor_sources.resize(uses_sampler ? 2u : 1u);
+    program.descriptor_sources[0].dword_count = 8u;
+    program.descriptor_sources[0].indirect_descriptor =
+        DescriptorSource::IndirectDescriptor{
+            .selector = DescriptorSource::IndirectDescriptor::SelectorRead{
+                .source = 0, .stride = 32, .offset = 0},
+            .table_source = 0,
+            .table_stride = 32};
+    if (uses_sampler) {
+      program.descriptor_sources[1].dword_count = 4u;
+      program.info.samplers.push_back({1u, 0x10f0u});
+    }
+
+    ImageResource root{};
+    root.source = 0;
+    root.first_use_pc = 0x10f0u;
+    root.resource_class = resource_class;
+    root.numeric_class = numeric_class;
+    root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+    root.read = true;
+    root.written = atomic;
+    root.atomic = atomic;
+    program.info.images = {root};
+    if (uses_sampler) {
+      program.info.sampled_pairs.push_back({0u, 0u, 0x10f0u});
+    }
+
+    ResourceSpecialization specialization{};
+    ResourceSpecialization::Image spec_root{};
+    spec_root.numeric_class = numeric_class;
+    spec_root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+    spec_root.mip_count = 1u;
+    spec_root.indirect_root = 0u;
+    spec_root.indirect_mapping_offset = 0u;
+    spec_root.indirect_search_iterations = 2u;
+    ResourceSpecialization::Image spec_cand = spec_root;
+    spec_cand.indirect_search_iterations = 0u;
+    specialization.images = {spec_root, spec_cand};
+    specialization.samplers.resize(program.info.samplers.size());
+
+    ApplyResourceSpecialization(program, specialization);
+    Check(program.info.images.size() == 2u &&
+              program.info.images[0].indirect_resources.size() == 2u,
+          "indirect query/atomic test did not produce two indirect image candidates");
+    ShaderComputeInputInfo compute{};
+    program.shader_info_complete = false;
+    CollectShaderInfo(program, {.compute = &compute});
+    const auto spirv = ShaderRecompiler::Spirv::EmitProgram(program, {.compute = &compute});
+    Check(SpirvContainsOpcode(spirv, static_cast<uint32_t>(expected_spirv_op)),
+          label);
+    if (atomic) {
+      Check(SpirvContainsCapability(
+                spirv, spv::CapabilityStorageImageArrayNonUniformIndexing),
+            "indirect image atomic omitted non-uniform storage array capability");
+    }
+    CheckSpirvBinaryValidates(spirv);
+  };
+
+  test_case(ValueOpcode::ImageQueryDimensions, ImageResourceClass::Sampled,
+            Prospero::TextureNumericClass::Float, false, false,
+            spv::OpImageQuerySizeLod,
+            "indirect ImageQueryDimensions failed SPIR-V validation");
+  test_case(ValueOpcode::ImageQueryLod, ImageResourceClass::Sampled,
+            Prospero::TextureNumericClass::Float, false, true,
+            spv::OpImageQueryLod,
+            "indirect ImageQueryLod failed SPIR-V validation");
+  test_case(ValueOpcode::ImageAtomicIAdd32, ImageResourceClass::Storage,
+            Prospero::TextureNumericClass::Uint, true, false,
+            spv::OpImageTexelPointer,
+            "indirect ImageAtomicIAdd32 failed SPIR-V validation");
+}
+
+void TestVectorBankAndConstPropBounded() {
+  using namespace ShaderRecompiler::IR;
+  // Span > 16 VGPRs across V_MOVRELS_B32/V_MOVRELD_B32 so Translator lowers via VectorBank.
+  const uint32_t shader[] = {
+      EncodeSMovB32(0, 0),            // s0 = user_data[0]
+      EncodeSMovB32(1, 1),
+      EncodeSMovB32(2, 2),
+      EncodeSMovB32(3, 3),
+      EncodeVop1(0x01, 20, 128 + 11), // v20 = 11
+      EncodeVop1(0x01, 21, 128 + 22), // v21 = 22
+      EncodeSMovB32(124, 129),        // m0 = 1
+      EncodeVop1(0x43, 2, 256 + 20),  // v_movrels_b32 v2, v20
+      EncodeVop1(0x42, 20, 256 + 2),  // v_movreld_b32 v20, v2
+      EncodeVop1(0x01, 40, 256 + 2),  // v40 = v2 (expands vector_limit >= 41 -> span > 16)
+      EncodeMubuf0(0x1cu, 0, false),
+      EncodeMubuf1(40, 0, 0),         // buffer_store_dword v40 -> s[0:3]
+      EncodeSopp(0x01),               // s_endpgm
+  };
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  auto input = *options.input_info.compute;
+  input.thread_ids_num = 1u;
+  input.threads_num[0] = 64u;
+  input.wave_size = 64u;
+  input.host_subgroup_size = 32u;
+  options.wave_size = 64u;
+  options.input_info.compute = &input;
+  std::array<uint32_t, 64> user_data{};
+  user_data[0] = 0x1000u;
+  user_data[2] = 64u;
+  user_data[3] = 3u << 28u;
+  options.user_data = user_data;
+
+  const auto translated = ShaderRecompiler::TranslateProgram(shader, options);
+  Check(translated.program.vector_bank_dwords >= 11u,
+        "large-span V_MOVREL shader did not allocate VectorBank storage");
+  uint32_t load_count = 0u, store_count = 0u;
+  for (const auto *block : translated.program.blocks) {
+    for (const auto &inst : *block) {
+      if (inst.GetOpcode() == ValueOpcode::LoadVectorBankU32) ++load_count;
+      if (inst.GetOpcode() == ValueOpcode::StoreVectorBankU32) ++store_count;
+    }
+  }
+  Check(load_count >= 1u && store_count >= 1u,
+        "VectorBank lowering omitted LoadVectorBankU32/StoreVectorBankU32");
+  const auto result = RecompileForTest(shader, options);
+  CheckSpirvBinaryValidates(result.spirv);
+
+  // Verify deep SelectU32/Phi chains fold without quadratic QueueUsers blowup.
+  Program stress{};
+  stress.stage = ShaderType::Compute;
+  stress.wave_size = 64u;
+  stress.block_storage.push_back(std::make_unique<Block>());
+  auto *b = stress.block_storage.back().get();
+  stress.blocks.push_back(b);
+  Value cond(&b->AppendNewInst(ValueOpcode::INotEqual32,
+                               {Value(&b->AppendNewInst(ValueOpcode::GetBuiltin,
+                                   {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+                                    Value(0u)})),
+                                Value(0u)}));
+  Value chain(0u);
+  for (uint32_t k = 0; k < 400u; ++k) {
+    chain = Value(&b->AppendNewInst(ValueOpcode::SelectU32, {cond, Value(k), chain}));
+  }
+  auto &zero_const = b->AppendNewInst(ValueOpcode::IAdd32, {Value(1u), Value(2u)});
+  auto &dead_fold = b->AppendNewInst(ValueOpcode::SelectU32,
+                                      {Value(true), Value(&zero_const), chain});
+  auto &ref = b->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&dead_fold)});
+  const auto t0 = std::chrono::steady_clock::now();
+  ConstantPropagationPass(stress.blocks, stress.wave_size);
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  Check(ref.Arg(0).Resolve() == Value(3u) && elapsed_ms < 250,
+        "ConstantPropagationPass took too long or missed fold on deep SelectU32 chain");
+}
+
+void TestLinearGatherLodSpirv() {
+  const uint32_t shader[] = {
+      EncodeMimg0(0x44, 0x1),
+      EncodeMimg1(4, 0, 2, 0),
+      EncodeMubuf0(0x1cu, 0, false),
+      EncodeMubuf1(4, 4, 0),
+      EncodeSopp(0x01),
+  };
+  std::array<uint32_t, 64> user_data{};
+  user_data[0] = 0x1000u;
+  user_data[1] =
+      (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) << 20u) |
+      (3u << 30u);
+  user_data[2] = 3u | (15u << 14u);
+  user_data[3] =
+      Libs::Graphics::DstSel(4, 5, 6, 7) |
+      (3u << 16u) |
+      (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+  user_data[8] = 0x000001b6u;
+  user_data[9] = 0x00fff000u;
+  user_data[10] = 0x0a500000u;
+  user_data[11] = 0u;
+  user_data[16] = 0x8000u;
+  user_data[17] = 0u;
+  user_data[18] = 16u;
+  user_data[19] = 3u << 28u;
+
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  const auto result = RecompileForTest(shader, options);
+  CheckSpirvBinaryValidates(result.spirv);
+  const auto disasm = DisassembleSpirvBinary(result.spirv);
+  const auto gather_count = CountSourceOccurrences(disasm, "OpImageGather ");
+  const auto ftou_count = CountSourceOccurrences(disasm, "OpConvertFToU ");
+  const auto and_count = CountSourceOccurrences(disasm, "OpLogicalAnd ");
+  if (gather_count != 4u || ftou_count != 1u || and_count != 2u) {
+    std::fprintf(stderr,
+                 "TestLinearGatherLodSpirv counts: gather=%u ftou=%u and=%u\n",
+                 gather_count, ftou_count, and_count);
+  }
+  Check(gather_count == 4u,
+        "linear gather_lod did not emit four per-mip OpImageGather arms");
+  Check(ftou_count == 1u && and_count == 2u,
+        "linear gather_lod did not gate half-level point rounding on point mip filter");
+}
+
+void TestCoalescedLargeIndirectImageTableSpirv() {
+  using namespace ShaderRecompiler::IR;
+
+  Program program{};
+  program.stage = ShaderType::Compute;
+  program.wave_size = 64u;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.shader_info_complete = false;
+  program.block_storage.push_back(std::make_unique<Block>());
+  auto *block = program.block_storage.back().get();
+  program.blocks.push_back(block);
+
+  auto &key = block->AppendNewInst(ValueOpcode::LaneId);
+  auto &image = block->AppendNewInst(
+      ValueOpcode::GetImageResource,
+      {Value(&key), Value(0u), Value(0u), Value(0u),
+       Value(0u), Value(0u), Value(0u), Value(0u)});
+  image.SetFlags<uint32_t>(0u);
+  auto &address = block->AppendNewInst(
+      ValueOpcode::MakeImageAddress,
+      {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u)});
+  MemoryInfo memory{};
+  memory.kind = ResourceKind::Image;
+  memory.resource = 0u;
+  memory.dmask = 0xfu;
+  memory.image_dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+  memory.image_address_components = 2u;
+  program.memory_info.push_back(memory);
+  const MemoryFlags memory_flags{0u, 0x10f0u};
+  uint64_t memory_flag_bits = 0;
+  std::memcpy(&memory_flag_bits, &memory_flags, sizeof(memory_flags));
+
+  auto &read_a = block->AppendNewInst(
+      ValueOpcode::ImageRead, {Value(&image), Value(&address), Value(true)},
+      memory_flag_bits);
+  auto &read_b = block->AppendNewInst(
+      ValueOpcode::ImageRead, {Value(&image), Value(&address), Value(true)},
+      memory_flag_bits);
+  auto &ax = block->AppendNewInst(ValueOpcode::CompositeExtractU32x4,
+                                  {Value(&read_a), Value(0u)});
+  auto &bx = block->AppendNewInst(ValueOpcode::CompositeExtractU32x4,
+                                  {Value(&read_b), Value(0u)});
+  auto &sum = block->AppendNewInst(ValueOpcode::IAdd32, {Value(&ax), Value(&bx)});
+  block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&sum)});
+
+  program.descriptor_sources.resize(1);
+  program.descriptor_sources[0].dword_count = 8u;
+  program.descriptor_sources[0].indirect_descriptor =
+      DescriptorSource::IndirectDescriptor{
+          .selector = DescriptorSource::IndirectDescriptor::SelectorRead{
+              .source = 0u, .stride = 32u, .offset = 0u},
+          .table_source = 0u,
+          .table_stride = 32u};
+
+  ImageResource float_tmpl{};
+  float_tmpl.source = 0u;
+  float_tmpl.first_use_pc = 0x10f0u;
+  float_tmpl.resource_class = ImageResourceClass::Sampled;
+  float_tmpl.numeric_class = Prospero::TextureNumericClass::Float;
+  float_tmpl.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+  float_tmpl.read = true;
+  float_tmpl.descriptor_index = 100u;
+  float_tmpl.indirect_root = 0u;
+  float_tmpl.indirect_mapping_offset = 0u;
+  float_tmpl.indirect_search_iterations = 0u;
+
+  ImageResource uint_tmpl = float_tmpl;
+  uint_tmpl.numeric_class = Prospero::TextureNumericClass::Uint;
+  uint_tmpl.indirect_root = ImageResource::NoIndirectImage;
+
+  program.info.images.push_back(float_tmpl); // ordinal 0 (descriptor_index = 100)
+  program.info.images[0].indirect_resources.push_back(0u);
+
+  // 20 alternating runs of size 2 (40 entries total); ordinal 1 has a slot gap vs ordinal 0.
+  for (uint32_t run = 0u; run < 20u; ++run) {
+    const bool is_uint = (run & 1u) != 0u;
+    const uint32_t start = run == 0u ? 1u : 0u;
+    for (uint32_t j = start; j < 2u; ++j) {
+      ImageResource entry = is_uint ? uint_tmpl : float_tmpl;
+      entry.indirect_root = ImageResource::NoIndirectImage;
+      entry.descriptor_index = (run == 0u) ? 201u : (300u + run * 10u + j);
+      const uint32_t idx = static_cast<uint32_t>(program.info.images.size());
+      program.info.images.push_back(entry);
+      program.info.images[0].indirect_resources.push_back(idx);
+    }
+  }
+
+  ShaderComputeInputInfo compute{};
+  compute.thread_ids_num = 1u;
+  compute.threads_num[0] = 64u;
+  compute.wave_size = 64u;
+  compute.host_subgroup_size = 32u;
+  CollectShaderInfo(program, {.compute = &compute});
+  const auto spirv =
+      ShaderRecompiler::Spirv::EmitProgram(program, {.compute = &compute});
+  CheckSpirvBinaryValidates(spirv);
+  const auto disasm = DisassembleSpirvBinary(spirv);
+  const auto fetch_count = CountSourceOccurrences(disasm, "OpImageFetch ");
+  const auto switch_count = CountSourceOccurrences(disasm, "OpSwitch ");
+  const auto call_count = CountSourceOccurrences(disasm, "OpFunctionCall ");
+  if (fetch_count != 8u || switch_count != 4u || call_count != 4u) {
+    std::fprintf(stderr, "TestCoalescedLargeIndirectImageTableSpirv counts: fetch=%u switch=%u call=%u\n",
+                 fetch_count, switch_count, call_count);
+  }
+  Check(fetch_count == 8u,
+        "large indirect image table did not coalesce across non-contiguous runs");
+  Check(switch_count == 4u,
+        "large indirect image table emitted per-run switches instead of per-group");
+  Check(call_count == 4u,
+        "large indirect image table did not reuse binary-search resolver helper");
+}
+
 void TestNewShaderRecompilerCubeSampleCoordinates() {
   constexpr uint32_t MimgDimCube = 3;
   const uint32_t shader[] = {
@@ -5587,6 +6222,23 @@ void TestImageAddressOperands() {
         "captured IMAGE_GATHER4_C_L lost compare/LOD, NSA, or result metadata");
   Check(Decoder::InstructionToString(gather).find("IMAGE_GATHER4_C_L") != std::string::npos,
         "captured IMAGE_GATHER4_C_L is missing from the decoded dump");
+  // Captured MIMG opcode=0x54 (IMAGE_GATHER4_L_O) from PPSA38500 PC 0x0f04.
+  const uint32_t captured_lo[] = {0xf150010au, 0x00820000u, 0x0011100fu};
+  Decoder::Instruction gather_lo;
+  Decoder::DecodeInstruction(captured_lo, 0, gather_lo);
+  Check(gather_lo.opcode == Decoder::Opcode::IMAGE_GATHER4_L_O &&
+            gather_lo.opcode_id == 0x54u && gather_lo.word_count == 3u &&
+            gather_lo.image_dimension == Decoder::ImageDimension::Dim2D &&
+            gather_lo.dmask == 1u && gather_lo.data_components == 4u &&
+            gather_lo.data_dwords == 4u && gather_lo.data_bits == 32u &&
+            gather_lo.image_sample_flags ==
+                (Decoder::ImageSampleFlagLod | Decoder::ImageSampleFlagOffset) &&
+            gather_lo.image_address_components == 4u &&
+            gather_lo.image_nsa_dwords == 1u && gather_lo.dst.reg == 0u &&
+            gather_lo.src0.reg == 0u && gather_lo.src1.reg == 8u &&
+            gather_lo.src2.reg == 16u && gather_lo.image_nsa_addr[0] == 15u &&
+            gather_lo.image_nsa_addr[1] == 16u && gather_lo.image_nsa_addr[2] == 17u,
+        "captured IMAGE_GATHER4_L_O (0x54) lost LOD/offset, NSA, or result metadata");
   struct Case {
     uint32_t opcode;
     uint32_t dimension;
@@ -5602,6 +6254,8 @@ void TestImageAddressOperands() {
       Case{0x3d, 1, true, false, 5, 4},  // offset, half bias, full dref, packed xy
       Case{0x20, 2, true, true, 3, 2},   // packed xy/z in nonconsecutive VGPRs
       Case{0x4c, 1, false, true, 4, 4},  // full dref, xy, and LOD in NSA VGPRs
+      Case{0x54, 1, false, true, 4, 4},  // offset, xy, and LOD in NSA VGPRs
+      Case{0x5c, 1, false, true, 5, 5},  // offset, dref, xy, and LOD in NSA VGPRs
       Case{0x0e, 1, false, false, 1, 1}, // resource query mip
   };
   for (const auto &test : cases) {
@@ -6760,6 +7414,53 @@ void TestCustomVintrpMovTranslation() {
   Check(SpirvHasDecorationValue(mixed_linear_result.spirv, 11u, 5287u),
         "mixed linear input did not use BaryCoordNoPerspKHR");
   CheckSpirvBinaryValidates(mixed_linear_result.spirv);
+
+#if defined(__APPLE__)
+  auto split_options = MakeCompileOptions(ShaderType::Pixel);
+  split_options.split_per_vertex_inputs = true;
+  split_options.dump_ir = true;
+
+  mixed_ps_info.ps_no_perspective = false;
+  split_options.input_info.pixel = &mixed_ps_info;
+  auto split_mixed = RecompileForTest(mixed_shader, split_options);
+  Check(!SpirvHasDecorationValueWithDecoration(split_mixed.spirv, 30u, 0u, 5285u),
+        "split per-vertex Metal lowering still emitted PerVertexKHR");
+  Check(SpirvHasDecorationValueWithDecoration(split_mixed.spirv, 30u, 64u, 14u),
+        "split per-vertex Metal lowering did not emit flat sentinel location 64");
+  Check(CollectMetalFlatAliasLocationMask(split_mixed.spirv) == 1u,
+        "CollectMetalFlatAliasLocationMask did not report sentinel location 0");
+  CheckSpirvBinaryValidates(split_mixed.spirv);
+
+  split_options.input_info.pixel = &custom_ps_info;
+  custom_ps_info.custom_interpolation_mask = 1;
+  custom_ps_info.interpolator_settings[0] = 0x00000420u;
+  auto split_custom = RecompileForTest(shader, split_options);
+  Check(!SpirvHasDecorationValueWithDecoration(split_custom.spirv, 30u, 0u, 5285u),
+        "split custom VINTRP Metal lowering still emitted PerVertexKHR");
+  CheckSpirvBinaryValidates(split_custom.spirv);
+
+  const uint32_t producer_vs[] = {
+      EncodeVop1(0x01, 0, 128),
+      EncodeExp0(0x0c, 0xf, false),
+      EncodeExp1(0, 0, 0, 0),
+      EncodeExp0(0x20, 0xf, true),
+      EncodeExp1(0, 0, 0, 0),
+      EncodeSopp(0x01),
+  };
+  ShaderVertexInputInfo split_vs_info{};
+  auto vs_options = MakeCompileOptions(ShaderType::Vertex);
+  vs_options.input_info.vertex = &split_vs_info;
+  vs_options.split_per_vertex_inputs = true;
+  auto vs_result = RecompileForTest(producer_vs, vs_options);
+  std::vector<uint32_t> patched_vs;
+  std::vector<uint32_t> patched_ps;
+  Check(PatchMetalFlatAliasStageIo(vs_result.spirv, split_mixed.spirv, patched_vs, patched_ps),
+        "PatchMetalFlatAliasStageIo did not patch split pixel input");
+  Check(CollectMetalFlatAliasLocationMask(patched_ps) == 0u,
+        "PatchMetalFlatAliasStageIo left sentinel flat alias location behind");
+  CheckSpirvBinaryValidates(patched_vs);
+  CheckSpirvBinaryValidates(patched_ps);
+#endif
 }
 
 void TestPerspectiveCentroidInputs() {
@@ -10619,6 +11320,117 @@ void TestCapturedBufferAtomicsX2() {
   }
 }
 
+void TestEmulatedInt64AtomicsForMetal() {
+  using ShaderRecompiler::IR::ValueOpcode;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.dump_ir = true;
+  options.emulate_int64_atomics = true;
+
+  struct BufferCase {
+    std::array<uint32_t, 2> words;
+    uint32_t data_vgpr;
+    const char *ir_name;
+    ValueOpcode ir_opcode;
+  };
+  const BufferCase buffer_cases[] = {
+      {{EncodeMubuf0(0x52, 0, false, false), 0x80000000u}, 0u,
+       "BufferAtomicIAdd64", ValueOpcode::BufferAtomicIAdd64},
+      {{EncodeMubuf0(0x59, 0, false, false), 0x80000000u}, 0u,
+       "BufferAtomicAnd64", ValueOpcode::BufferAtomicAnd64},
+      {{EncodeMubuf0(0x5a, 0, false, false), 0x80000000u}, 0u,
+       "BufferAtomicOr64", ValueOpcode::BufferAtomicOr64},
+      {{EncodeMubuf0(0x50, 0, false, false), 0x80000900u}, 9u,
+       "BufferAtomicSwap64", ValueOpcode::BufferAtomicSwap64},
+  };
+
+#if defined(__APPLE__)
+  std::string metal_error;
+  auto backend = MetalBackend::Create(&metal_error);
+  Check(backend != nullptr, "MetalBackend::Create failed during emulated int64 atomic test");
+  auto check_metal_compiles = [&](std::span<const uint32_t> spirv, const char *label) {
+    MetalAbiOptions abi_opts{};
+    abi_opts.msl_major = 3;
+    abi_opts.msl_minor = 1;
+    abi_opts.use_argument_buffers = true;
+    auto translated = TranslateSpirvToMslWithAbi(spirv, abi_opts);
+    Check(translated.ok, label);
+    std::string pso_error;
+    auto pso = MetalComputePipeline::Compile(backend->DeviceHandle(), translated, {}, &pso_error);
+    Check(pso != nullptr, label);
+  };
+#endif
+
+  for (const auto &test : buffer_cases) {
+    for (const bool glc : {false, true}) {
+      const uint32_t mubuf0 = test.words[0] | (glc ? (1u << 14u) : 0u);
+      const std::array shader = {
+          mubuf0,
+          test.words[1],
+          EncodeMubuf0(0x1d, 32, false),
+          EncodeMubuf1(test.data_vgpr, 0, 0),
+          EncodeSopp(0x01),
+      };
+      auto result = RecompileForTest(shader, options);
+      Check((result.ir_dump.find(test.ir_name) != std::string::npos),
+            "emulated 64-bit buffer atomic did not preserve IR opcode");
+      CheckSpirvBinaryValidates(result.spirv);
+
+      const auto source = DisassembleSpirvBinary(result.spirv);
+      Check((source.find("OpCapability Int64Atomics") == std::string::npos),
+            "emulated 64-bit buffer atomic still emitted Int64Atomics");
+      Check((source.find("buffers_u64") == std::string::npos),
+            "emulated 64-bit buffer atomic still emitted buffers_u64");
+      Check((source.find("ArrayStride 8") == std::string::npos),
+            "emulated 64-bit buffer atomic still emitted 8-byte buffer stride");
+#if defined(__APPLE__)
+      check_metal_compiles(result.spirv,
+                           "emulated 64-bit buffer atomic failed Metal translation/compile");
+#endif
+    }
+  }
+
+  struct SharedCase {
+    std::array<uint32_t, 2> ds_words;
+    bool requires_lock;
+  };
+  const SharedCase shared_cases[] = {
+      {{EncodeDs0(0x40, 8), EncodeDs1(0, 2, 0)}, false},       // DS_ADD_U64
+      {{EncodeDs0(0x4a, 8), EncodeDs1(0, 2, 0)}, false},       // DS_OR_B64
+      {{EncodeDs0(0x68, 8), EncodeDs1(6, 2, 0)}, true},        // DS_MAX_RTN_U64
+      {{EncodeDs0(0x70, 16), EncodeDs1Ex(6, 4, 2, 0)}, true},  // DS_CMPST_RTN_B64
+  };
+  for (const auto &test : shared_cases) {
+    const std::array shader = {
+        EncodeVop1(0x01, 0, 128), // v0 = 0 (addr)
+        EncodeVop1(0x01, 2, 129), // v2 = 1 (data0.x)
+        EncodeVop1(0x01, 3, 130), // v3 = 2 (data0.y)
+        EncodeVop1(0x01, 4, 131), // v4 = 3 (data1.x)
+        EncodeVop1(0x01, 5, 132), // v5 = 4 (data1.y)
+        test.ds_words[0],
+        test.ds_words[1],
+        EncodeMubuf0(0x1d, 32, false),
+        EncodeMubuf1(6, 0, 0),
+        EncodeSopp(0x01),
+    };
+    auto result = RecompileForTest(shader, options);
+    CheckSpirvBinaryValidates(result.spirv);
+
+    const auto source = DisassembleSpirvBinary(result.spirv);
+    Check((source.find("OpCapability Int64Atomics") == std::string::npos),
+          "emulated 64-bit LDS atomic still emitted Int64Atomics");
+    Check((source.find("WorkgroupMemoryExplicitLayoutKHR") == std::string::npos),
+          "emulated 64-bit LDS atomic still emitted WorkgroupMemoryExplicitLayoutKHR");
+    Check((source.find("lds_qwords") == std::string::npos),
+          "emulated 64-bit LDS atomic still emitted lds_qwords");
+    Check((source.find("lds_atomic64_locks") != std::string::npos) == test.requires_lock,
+          "emulated 64-bit LDS atomic lock allocation did not match wait-free/locked class");
+#if defined(__APPLE__)
+    check_metal_compiles(result.spirv,
+                         "emulated 64-bit LDS atomic failed Metal translation/compile");
+#endif
+  }
+}
+
 void TestNewShaderRecompilerBranchConditionForms() {
   struct Case {
     uint32_t opcode;
@@ -10752,8 +11564,8 @@ void TestMemoryFedScalarLeafCall() {
   IR::SrtRuntime runtime{.read_memory = read, .userdata = &memory, .read_specialization_memory = read};
   const auto options = MakeCompileOptions(ShaderType::Compute);
   auto source = PrepareShaderSource(shader, options);
-  Check(source.call && source.decoded.has_swap_pc &&
-            source.decoded.instructions[source.call->instruction].branch_target == UINT32_MAX,
+  Check(!source.calls.empty() && source.decoded.has_swap_pc &&
+            source.decoded.instructions[source.calls[0].instruction].branch_target == UINT32_MAX,
         "memory-fed SWAPPC did not retain an unresolved target");
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   ExpectFatal([&] { (void)TranslateProgram(source.decoded, options); },
@@ -10761,7 +11573,7 @@ void TestMemoryFedScalarLeafCall() {
 #endif
   const auto& linked = RefreshShaderSource(source, runtime);
   Check(linked.has_swap_pc && source.revision == 1 && linked.instructions.back().branch_target == 0x40 &&
-            linked.instructions[source.call->instruction].branch_target == 0x44 &&
+            linked.instructions[source.calls[0].instruction].branch_target == 0x44 &&
             source.reads.back() == std::pair<uint64_t, uint64_t>{base + 0x100, 12},
         "aliased call target, exact leaf range, or continuation was lost");
   const auto* storage = linked.instructions.data();
@@ -10770,6 +11582,9 @@ void TestMemoryFedScalarLeafCall() {
   Check(source.revision == 1 && source.linked->decoded.instructions.data() == storage &&
             source.linked->observed_function.data() == scratch,
         "unchanged leaf rebuilt decoded instructions or refresh storage");
+  const auto structured = CFG::Structurize(CFG::BuildGraph(linked));
+  Check(!structured.unsupported && structured.natural_loops.empty(),
+        "single-call scalar leaf introduced a synthetic loop");
   auto translated = TranslateProgram(linked, options);
   translated.program.source_reads = source.reads;
   const auto plan = IR::ExtractResourcePlan(translated.program);
@@ -10853,17 +11668,193 @@ void TestMemoryFedScalarLeafCall() {
   auto pair_source = PrepareShaderSource(high_writer, options);
   IR::SrtWalker pair_walker(pair_source.call_targets, runtime);
   uint32_t high = 1;
-  Check(pair_walker.Evaluate(pair_source.call->target[1], high) && high == 0,
+  Check(pair_walker.Evaluate(pair_source.calls[0].target[1], high) && high == 0,
         "scalar pair producer used a stale preceding high-half definition");
   const uint32_t joined[] = {
       EncodeSopp(0x04, 2), EncodeSMovB32(14, 129), EncodeSopp(0x02, 1),
       EncodeSMovB32(14, 130), EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
   ExpectFatal([&] { (void)PrepareShaderSource(joined, options); },
               "ambiguous reaching definitions were accepted for a call target");
-  const uint32_t multiple[] = {EncodeSop1(0x21, 14, 14), EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
-  ExpectFatal([&] { (void)PrepareShaderSource(multiple, options); },
-              "call metadata bypassed the multiple-call rejection");
+  const uint32_t clobbered_second_call[] = {
+      EncodeSMovB32(14, 129), EncodeSMovB32(15, 128),
+      EncodeSop1(0x21, 14, 14), EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  ExpectFatal([&] { (void)PrepareShaderSource(clobbered_second_call, options); },
+              "second SWAPPC bypassed scalar return clobber rejection");
+  auto ps_options = MakeCompileOptions(ShaderType::Pixel);
+  const uint32_t non_compute_call[] = {EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  ExpectFatal([&] { (void)PrepareShaderSource(non_compute_call, ps_options); },
+              "non-compute SWAPPC was accepted");
 #endif
+}
+
+void TestScalarShaderMultiCallLoopWithSharedLeaf() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0060000ull;
+  struct Memory {
+    std::array<uint32_t, 256> words{};
+    uint64_t end = base + 0x400;
+  } memory;
+  // User data: s[4:5] -> leaf A (base + 0x100), s[8:9] -> leaf B (base + 0x200),
+  // s[24..27] -> writable output buffer descriptor.
+  std::array<uint32_t, 32> user_data{};
+  user_data[4] = static_cast<uint32_t>(base + 0x100);
+  user_data[5] = static_cast<uint32_t>(base >> 32u);
+  user_data[8] = static_cast<uint32_t>(base + 0x200);
+  user_data[9] = static_cast<uint32_t>(base >> 32u);
+  user_data[25] = static_cast<uint32_t>(base >> 32u);
+  user_data[26] = 16;
+  user_data[27] = 3u << 28u;
+
+  // Leaf A at base + 0x100: vector ALU with literal + internal forward branch over an early return.
+  //   0x00: s_cbranch_scc1 +3 (-> 0x10)
+  //   0x04: v_mov_b32 v6, 0x00000011 (literal)
+  //   0x0c: s_setpc_b64 s[14:15]
+  //   0x10: v_mov_b32 v6, 0x00000022 (literal)
+  //   0x18: s_setpc_b64 s[14:15]
+  memory.words[64] = EncodeSopp(0x05, 3);
+  memory.words[65] = EncodeVop1(0x01, 6, 255);
+  memory.words[66] = 0x00000011u;
+  memory.words[67] = EncodeSop1(0x20, 0, 14);
+  memory.words[68] = EncodeVop1(0x01, 6, 255);
+  memory.words[69] = 0x00000022u;
+  memory.words[70] = EncodeSop1(0x20, 0, 14);
+
+  // Leaf B at base + 0x200: accumulate into v7 using VGPR and 1-word S_SETPC_B64.
+  memory.words[128] = EncodeVop2(0x25, 7, 129, 6);       // v_add_nc_u32 v7, 1, v6
+  memory.words[129] = EncodeSop1(0x20, 0, 14);           // s_setpc_b64 s[14:15]
+
+  const uint32_t shader[] = {
+      EncodeSMovB32(20, 128),               // s20 = 0 (loop counter outside loop before entry check)
+      EncodeVop1(0x01, 6, 128),             // v6 = 0
+      EncodeVop1(0x01, 7, 128),             // v7 = 0
+      // loop_hdr (pc = 0x0c):
+      EncodeSopc(0x04, 20, 130),            // s_cmp_lt_u32 s20, 2
+      EncodeSopp(0x04, 14),                 // s_cbranch_scc0 -> epilogue (+14 dwords -> pc 0x4c)
+      EncodeSop2(0x00, 20, 20, 129),        // s_add_u32 s20, s20, 1
+      EncodeSMovB32(14, 4),                 // call 0: s14 = s4
+      EncodeSMovB32(15, 5),                 // s15 = s5
+      EncodeSop1(0x21, 14, 14),             // s_swappc_b64 s14, s14 (A)
+      EncodeSMovB32(14, 8),                 // call 1: s14 = s8
+      EncodeSMovB32(15, 9),                 // s15 = s9
+      EncodeSop1(0x21, 14, 14),             // s_swappc_b64 s14, s14 (B)
+      EncodeSMovB32(14, 8),                 // call 2: s14 = s8
+      EncodeSMovB32(15, 9),                 // s15 = s9
+      EncodeSop1(0x21, 14, 14),             // s_swappc_b64 s14, s14 (B)
+      EncodeSMovB32(14, 8),                 // call 3: s14 = s8
+      EncodeSMovB32(15, 9),                 // s15 = s9
+      EncodeSop1(0x21, 14, 14),             // s_swappc_b64 s14, s14 (B)
+      EncodeSopp(0x02, 0xfff0u),            // s_branch -> loop_hdr (-16 dwords: from 0x4c -> 0x0c)
+      // epilogue (pc = 0x4c):
+      EncodeVop1(0x01, 1, 256 + 7),         // v1 = v7
+      EncodeMubuf0(0x1c, 0, false),         // buffer_store_dword
+      EncodeMubuf1(1, 6, 0),                // srsrc = s[24:27]
+      EncodeSopp(0x01),                     // s_endpgm
+  };
+
+  const auto read = [](void* data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (address < base || address > m.end || out.size_bytes() > m.end - address) {
+      return false;
+    }
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data,
+                         .read_memory = read,
+                         .userdata = &memory,
+                         .read_specialization_memory = read};
+
+  auto source = PrepareShaderSource(shader, options);
+  Check(source.calls.size() == 4u && source.decoded.has_swap_pc,
+        "multi-call compute loop did not record all 4 SWAPPC calls");
+  const auto& linked = RefreshShaderSource(source, runtime);
+  Check(source.revision == 1u && source.linked->leaves.size() == 4u &&
+            source.reads.size() == 2u &&
+            source.reads[0] == std::pair<uint64_t, uint64_t>{base + 0x100, 28} &&
+            source.reads[1] == std::pair<uint64_t, uint64_t>{base + 0x200, 8},
+        "multi-call loop did not deduplicate shared leaf reads or decode early-return branch");
+  for (size_t k = 0; k < 4u; ++k) {
+    Check(linked.instructions[source.calls[k].instruction].branch_target != UINT32_MAX,
+          "multi-call link left call branch_target unresolved");
+  }
+  const auto* storage = linked.instructions.data();
+  const auto* scratch = source.linked->observed_function.data();
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 1u && source.linked->decoded.instructions.data() == storage &&
+            source.linked->observed_function.data() == scratch,
+        "unchanged multi-call leaves rebuilt decoded storage");
+  const auto structured = CFG::Structurize(CFG::BuildGraph(linked));
+  Check(!structured.unsupported && structured.natural_loops.size() == 1u,
+        "linked multi-call loop introduced synthetic dispatcher loops");
+  auto translated = TranslateProgram(linked, options);
+  translated.program.source_reads = source.reads;
+  const auto plan = IR::ExtractResourcePlan(translated.program);
+  IR::ResourceSnapshot snapshot;
+  IR::ResourceSpecialization specialization;
+  Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+        "multi-call loop resource materialization failed");
+  auto compiled = CompileProgram(std::move(translated), options, specialization);
+  CheckSpirvBinaryValidates(compiled.spirv);
+
+  // Modifying shared leaf B invalidates cached linked code cleanly.
+  memory.words[128] = EncodeVop2(0x25, 7, 130, 6);
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 2u, "editing shared leaf did not invalidate multi-call cache");
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  // Clobbering a register used later across a call must be rejected.
+  memory.words[64] = EncodeSMovB32(8, 129);
+  memory.words[65] = EncodeSop1(0x20, 0, 14);
+  ExpectFatal([&] { (void)RefreshShaderSource(source, runtime); },
+              "leaf clobbering cross-call scalar target dependency was linked");
+#endif
+
+  // Straight-line multi-call sequence building a Buffer SRD across calls must not produce
+  // synthetic dispatcher Phis that block ResourceTracking (matches CS 0x7b520ea0f30882a4).
+  user_data[0] = static_cast<uint32_t>(base + 0x80);
+  user_data[1] = static_cast<uint32_t>(base >> 32u);
+  user_data[12] = 16;
+  memory.words[32] = static_cast<uint32_t>(base + 0x300);
+  memory.words[33] = static_cast<uint32_t>((base >> 32u) & 0xffffu);
+  memory.words[64] = EncodeVop1(0x01, 6, 255);
+  memory.words[65] = 0x00000011u;
+  memory.words[66] = EncodeSop1(0x20, 0, 14);
+  const uint32_t straight[] = {
+      EncodeSMovB32(14, 4),                     // call 0: Leaf A
+      EncodeSMovB32(15, 5),
+      EncodeSop1(0x21, 14, 14),
+      EncodeSmem0(0x01u, 24, 0), 0xfa000000u,   // s_load_dwordx2 s[24:25], s[0:1], 0
+      EncodeSopp(0x0cu, 0xc07fu),               // s_waitcnt
+      EncodeSMovB32(14, 8),                     // call 1: Leaf B
+      EncodeSMovB32(15, 9),
+      EncodeSop1(0x21, 14, 14),
+      EncodeSMovB32(26, 12),                    // s26 = user_data[12]
+      EncodeSMovB32(27, 255), 0x00016204u,      // s27 = format/stride flags
+      EncodeSop1(0x1du, 25, 128 + 19),          // s_bitset1_b32 s25, 19
+      EncodeVop1(0x01, 1, 256 + 6),             // v1 = v6
+      EncodeVop1(0x01, 2, 256 + 7),             // v2 = v7
+      EncodeVop1(0x01, 3, 128),                 // v3 = 0 (idx)
+      EncodeMubuf0(0x1du, 0, true),             // buffer_store_dwordx2 v[1:2], v3, s[24:27]
+      EncodeMubuf1(1, 6, 3),
+      EncodeSopp(0x01),                         // s_endpgm
+  };
+  auto straight_source = PrepareShaderSource(straight, options);
+  const auto& straight_linked = RefreshShaderSource(straight_source, runtime);
+  const auto straight_cfg = CFG::Structurize(CFG::BuildGraph(straight_linked));
+  Check(!straight_cfg.unsupported && straight_cfg.natural_loops.empty(),
+        "straight-line multi-call shader produced synthetic loops");
+  auto straight_translated = TranslateProgram(straight_linked, options);
+  straight_translated.program.source_reads = straight_source.reads;
+  const auto straight_plan = IR::ExtractResourcePlan(straight_translated.program);
+  IR::ResourceSnapshot straight_snapshot;
+  IR::ResourceSpecialization straight_spec;
+  Check(IR::MaterializeResources(straight_plan, runtime, straight_snapshot, straight_spec),
+        "straight-line multi-call SRD with S_BITSET1_B32 failed materialization");
+  auto straight_compiled = CompileProgram(std::move(straight_translated), options, straight_spec);
+  CheckSpirvBinaryValidates(straight_compiled.spirv);
 }
 
 void TestNewShaderRecompilerSetpcBranch() {
@@ -10909,7 +11900,7 @@ void TestFusedShaderHandoffPreservesRegisters() {
   for (const auto handoff: {EncodeSop1(0x20, 0, 6), 0xbefd2106u}) {
     front[2] = handoff; // SETPC or captured SWAPPC with NULL destination
     auto source = PrepareShaderSource(front, options);
-    Check(!source.decoded.has_swap_pc && !source.call,
+    Check(!source.decoded.has_swap_pc && source.calls.empty(),
           "fused SETPC handoff entered scalar call preparation");
     auto translated = TranslateProgram(source.decoded, options);
     uint32_t allocations = 0;
@@ -15124,6 +16115,30 @@ void TestSrtWalkerRealSmemTranslation() {
   CheckFlattenedReadSlots(ir, 4, "real SMEM patch used the wrong flat offsets");
 }
 
+void TestSrtWalkerRealSmemNullRootJit() {
+  const uint32_t shader[] = {
+      EncodeSmem0(0x02, 0, 4),
+      125u << 25u, // s_load_dwordx4 s[0:3], s[8:9], 0
+      EncodeMubuf0(0x1c),
+      EncodeMubuf1(0, 0, 1),
+      EncodeSopp(0x01),
+  };
+  ShaderRecompiler::IR::Program ir;
+  BuildTypedPlan(shader, static_cast<uint32_t>(std::size(shader)), ir);
+  Check(ir.srt_reads.size() == 4,
+        "real SMEM zero-offset translation did not build four SRT reads");
+  const auto plan = ShaderRecompiler::IR::ExtractResourcePlan(ir);
+  Check(plan.srt_code != nullptr,
+        "real SMEM zero-offset plan did not compile native SRT walker");
+
+  std::array<uint32_t, 16> user_data = {};
+  std::vector<uint32_t> flat;
+  const ShaderRecompiler::IR::SrtRuntime runtime{user_data};
+  const auto walked = ShaderRecompiler::IR::SrtWalker(plan, runtime).RefreshFlatBuffer(flat);
+  Check(walked && flat == std::vector<uint32_t>{0u, 0u, 0u, 0u},
+        "native SRT walker failed or crashed on null root pointer at offset 0");
+}
+
 void TestSrtWalkerVccBaseTranslation() {
   const uint32_t shader[] = {
       EncodeSMovB32(106, 27),   EncodeSMovB32(107, 28),
@@ -15847,6 +16862,83 @@ void TestCapturedBufferStoreD16XyzwDecode() {
         "captured D16 XYZW store lost its full source VGPRs, index, or coherence flags");
 }
 
+void TestMubufD16FamilyDecodeAndTranslate() {
+  namespace Decoder = ShaderRecompiler::Decoder;
+  {
+    // Exact captured instruction from CS 0xbf0afea72ed31324 pc=0x260.
+    const uint32_t code[] = {0xe0982000u, 0x800b060au};
+    Decoder::Instruction inst;
+    Decoder::DecodeInstruction(code, 0, inst);
+    Check(inst.opcode == Decoder::Opcode::BUFFER_LOAD_FORMAT_D16_HI_X &&
+              inst.word_count == 2 && inst.data_dwords == 1 && inst.data_bits == 16 &&
+              inst.formatted && !inst.typed &&
+              inst.dst.kind == Decoder::OperandKind::Vgpr && inst.dst.reg == 6 &&
+              inst.dst.sdwa_sel == 5 &&
+              inst.src0.kind == Decoder::OperandKind::Vgpr && inst.src0.reg == 10 &&
+              inst.src1.kind == Decoder::OperandKind::Sgpr && inst.src1.reg == 44 &&
+              inst.idxen && !inst.offen,
+          "captured BUFFER_LOAD_FORMAT_D16_HI_X decoded incorrectly");
+  }
+
+  struct DecodeCase {
+    uint32_t encoding;
+    Decoder::Opcode opcode;
+    uint32_t data_dwords;
+    uint32_t data_bits;
+    uint32_t data_components;
+    uint32_t sdwa_sel;
+    bool data_signed;
+    bool formatted;
+    const char *name;
+  };
+  const DecodeCase cases[] = {
+      {0x21u, Decoder::Opcode::BUFFER_LOAD_UBYTE_D16_HI, 1u, 8u, 0u, 5u, false, false,
+       "BUFFER_LOAD_UBYTE_D16_HI"},
+      {0x22u, Decoder::Opcode::BUFFER_LOAD_SBYTE_D16, 1u, 8u, 0u, 4u, true, false,
+       "BUFFER_LOAD_SBYTE_D16"},
+      {0x23u, Decoder::Opcode::BUFFER_LOAD_SBYTE_D16_HI, 1u, 8u, 0u, 5u, true, false,
+       "BUFFER_LOAD_SBYTE_D16_HI"},
+      {0x26u, Decoder::Opcode::BUFFER_LOAD_FORMAT_D16_HI_X, 1u, 16u, 0u, 5u, false, true,
+       "BUFFER_LOAD_FORMAT_D16_HI_X"},
+      {0x81u, Decoder::Opcode::BUFFER_LOAD_FORMAT_D16_XY, 1u, 16u, 2u, 6u, false, true,
+       "BUFFER_LOAD_FORMAT_D16_XY"},
+      {0x82u, Decoder::Opcode::BUFFER_LOAD_FORMAT_D16_XYZ, 2u, 16u, 3u, 6u, false, true,
+       "BUFFER_LOAD_FORMAT_D16_XYZ"},
+      {0x85u, Decoder::Opcode::BUFFER_STORE_FORMAT_D16_XY, 1u, 16u, 2u, 6u, false, true,
+       "BUFFER_STORE_FORMAT_D16_XY"},
+      {0x86u, Decoder::Opcode::BUFFER_STORE_FORMAT_D16_XYZ, 2u, 16u, 3u, 6u, false, true,
+       "BUFFER_STORE_FORMAT_D16_XYZ"},
+  };
+
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.dump_ir = true;
+  for (const auto &c : cases) {
+    const uint32_t word0 = EncodeMubuf0(c.encoding) | ((c.encoding & 0x80u) != 0u ? (1u << 25u) : 0u);
+    const std::array code = {
+        EncodeVop1(0x01, 0, 128),
+        EncodeVop1(0x01, 1, 128),
+        EncodeVop1(0x01, 2, 128),
+        word0,
+        EncodeMubuf1(1, 0, 0),
+        EncodeMubuf0(0x1cu, 0, false),
+        EncodeMubuf1(1, 0, 0),
+        EncodeSopp(0x01),
+    };
+    Decoder::Instruction inst;
+    Decoder::DecodeInstruction(std::span(code).subspan(3u, 2u), 0u, inst);
+    Check(inst.opcode == c.opcode && inst.data_dwords == c.data_dwords &&
+              inst.data_bits == c.data_bits && inst.data_components == c.data_components &&
+              inst.dst.sdwa_sel == c.sdwa_sel && inst.data_signed == c.data_signed &&
+              inst.formatted == c.formatted,
+          "MUBUF D16 family metadata mismatch");
+
+    auto result = RecompileForTest(code, options);
+    Check(result.decoded_dump.find(c.name) != std::string::npos,
+          "MUBUF D16 family opcode missing from decoded dump");
+    CheckSpirvBinaryValidates(result.spirv);
+  }
+}
+
 void TestNewShaderRecompilerUnsupportedMemoryDecode() {
   const uint32_t mubuf_unknown[] = {EncodeMubuf0(0x7b), EncodeMubuf1(0, 0, 1),
                                     0xbf810000u};
@@ -16447,6 +17539,364 @@ void TestNewShaderRecompilerSpirvSizeBaselines() {
   CheckSpirvBlockSourceMapping(dispatcher_result);
 }
 
+void TestIntegerMrtExportFormats() {
+  const uint32_t ps_uncompressed[] = {
+      EncodeExp0(0x00, 0xf),
+      EncodeExp1(0, 1, 2, 3),
+      EncodeSopp(0x01),
+  };
+  const uint32_t ps_compressed[] = {
+      EncodeExp0(0x00, 0xf, true, true),
+      EncodeExp1(0, 1, 0, 0),
+      EncodeSopp(0x01),
+  };
+
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+
+  ShaderPixelInputInfo uint_mode1{};
+  uint_mode1.target_output_mode[0] = 1; // 32_R into Uint RT (e.g. R8Uint).
+  const auto baseline_key = MakeStageStaticKey(uint_mode1);
+  uint_mode1.target_uint_mask = 1u;
+  Check(MakeStageStaticKey(uint_mode1) != baseline_key,
+        "target_uint_mask was omitted from pixel stage cache key");
+  options.input_info.pixel = &uint_mode1;
+  auto uint_res = RecompileForTest(ps_uncompressed, options);
+  const auto uint_src = DisassembleSpirvBinary(uint_res.spirv);
+  Check(uint_src.find("OpVariable %_ptr_Output_v4uint Output") != std::string::npos,
+        "Uint MRT mode 1 did not emit v4uint fragment output");
+  CheckSpirvBinaryValidates(uint_res.spirv);
+
+  ShaderPixelInputInfo sint_mode9{};
+  sint_mode9.target_output_mode[0] = 9; // 32_ABGR into Sint RT (e.g. R16Sint).
+  sint_mode9.target_sint_mask = 1u;
+  Check(MakeStageStaticKey(sint_mode9) != baseline_key &&
+            MakeStageStaticKey(sint_mode9) != MakeStageStaticKey(uint_mode1),
+        "target_sint_mask was omitted from pixel stage cache key");
+  options.input_info.pixel = &sint_mode9;
+  auto sint_res = RecompileForTest(ps_uncompressed, options);
+  const auto sint_src = DisassembleSpirvBinary(sint_res.spirv);
+  Check(sint_src.find("OpVariable %_ptr_Output_v4int Output") != std::string::npos,
+        "Sint MRT mode 9 did not emit v4int fragment output");
+  CheckSpirvBinaryValidates(sint_res.spirv);
+
+  ShaderPixelInputInfo sint16_info{};
+  sint16_info.target_output_mode[0] = 8; // SINT16 compressed export.
+  options.input_info.pixel = &sint16_info;
+  auto sint16_res = RecompileForTest(ps_compressed, options);
+  const auto sint16_src = DisassembleSpirvBinary(sint16_res.spirv);
+  Check(sint16_src.find("OpVariable %_ptr_Output_v4int Output") != std::string::npos &&
+            CountSourceOccurrences(sint16_src, "OpBitFieldSExtract") == 4u,
+        "SINT16 compressed MRT export did not emit sign-extended v4int output");
+  CheckSpirvBinaryValidates(sint16_res.spirv);
+
+#if defined(__APPLE__)
+  const uint32_t dummy_vs[] = {
+      EncodeVop1(0x01, 0, 128),
+      EncodeExp0(0x0c, 0xf, true),
+      EncodeExp1(0, 0, 0, 0),
+      EncodeSopp(0x01),
+  };
+  auto vs_opts = MakeCompileOptions(ShaderType::Vertex);
+  auto vs_res = RecompileForTest(dummy_vs, vs_opts);
+  MetalAbiOptions abi_opts{};
+  abi_opts.msl_major = 3;
+  abi_opts.msl_minor = 1;
+  abi_opts.use_argument_buffers = true;
+  const auto vs_abi = TranslateSpirvToMslWithAbi(vs_res.spirv, abi_opts);
+  const auto uint_abi = TranslateSpirvToMslWithAbi(uint_res.spirv, abi_opts);
+  const auto sint_abi = TranslateSpirvToMslWithAbi(sint_res.spirv, abi_opts);
+  const auto sint16_abi = TranslateSpirvToMslWithAbi(sint16_res.spirv, abi_opts);
+  Check(vs_abi.ok && uint_abi.ok && sint_abi.ok && sint16_abi.ok,
+        "integer MRT SPIR-V failed MSL translation");
+  std::string metal_error;
+  auto backend = MetalBackend::Create(&metal_error);
+  Check(backend != nullptr, "MetalBackend::Create failed in integer MRT export test");
+  const auto compile_rt = [&](const MetalAbiTranslatedShader& fs, uint32_t mtl_fmt,
+                              const char* label) {
+    MetalRenderPipelineDesc pdesc{};
+    pdesc.color_count = 1;
+    pdesc.color_formats[0] = mtl_fmt;
+    pdesc.color_write_masks[0] = 0xfu;
+    pdesc.sample_count = 1;
+    pdesc.label = label;
+    std::string pso_error;
+    auto pso = MetalRenderPipeline::Compile(backend->DeviceHandle(), vs_abi, &fs, pdesc, &pso_error);
+    Check(pso != nullptr, label);
+  };
+  compile_rt(uint_abi, MetalPixelFormatFromVk(vk::Format::eR8Uint),
+             "Uint MRT failed Metal PSO compile against R8Uint");
+  compile_rt(sint_abi, MetalPixelFormatFromVk(vk::Format::eR16Sint),
+             "Sint MRT failed Metal PSO compile against R16Sint");
+  compile_rt(sint16_abi, MetalPixelFormatFromVk(vk::Format::eR16Sint),
+             "SINT16 MRT failed Metal PSO compile against R16Sint");
+#endif
+}
+
+void TestMetalSubgroupMemoryBarrierTranslation() {
+#if defined(__APPLE__)
+  using namespace ShaderRecompiler;
+  const std::array code = {
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 0, 0),
+      0xbbfd0000u, // s_waitcnt_vscnt null, 0
+      EncodeMubuf0(0x32, 4, false, true), EncodeMubuf1(1, 0, 0),
+      EncodeSopp(0x01),
+  };
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  ShaderComputeInputInfo cs_info{};
+  cs_info.threads_num[0] = 64;
+  cs_info.threads_num[1] = 1;
+  cs_info.threads_num[2] = 1;
+  cs_info.thread_ids_num = 1;
+  cs_info.wave_size = 64;
+  options.input_info.compute = &cs_info;
+  const auto result = RecompileForTest(code, options);
+  CheckSpirvBinaryValidates(result.spirv);
+
+  std::vector<uint32_t> patched;
+  Check(PatchMetalSubgroupMemoryBarriers(result.spirv, patched),
+        "PatchMetalSubgroupMemoryBarriers did not rewrite OpControlBarrier(Subgroup, Device)");
+  CheckSpirvBinaryValidates(patched);
+  const auto patched_src = DisassembleSpirvBinary(patched);
+  Check(patched_src.find("OpControlBarrier %uint_3 %uint_1") == std::string::npos &&
+            CountSourceOccurrences(patched_src, "OpMemoryBarrier %uint_1 %uint_2116") >= 1u &&
+            CountSourceOccurrences(patched_src, "OpControlBarrier %uint_3 %uint_3 %uint_0") == 1u,
+        "Patched Metal SPIR-V did not split subgroup-device barrier cleanly");
+
+  const auto msl = TranslateSpirvToMsl(result.spirv);
+  Check(msl.ok && msl.msl_minor >= 2u, "TranslateSpirvToMsl did not target MSL 3.2+");
+  Check(msl.msl_source.find("atomic_thread_fence(") != std::string::npos &&
+            msl.msl_source.find("simdgroup_barrier(") != std::string::npos &&
+            msl.msl_source.find("threadgroup_barrier(") == std::string::npos,
+        "MSL 3.2 subgroup memory barrier emitted threadgroup_barrier instead of atomic_thread_fence + simdgroup_barrier");
+
+  MetalAbiOptions abi_opts{};
+  abi_opts.use_argument_buffers = true;
+  const auto abi = TranslateSpirvToMslWithAbi(result.spirv, abi_opts);
+  Check(abi.ok && abi.msl_minor >= 2u, "TranslateSpirvToMslWithAbi did not target MSL 3.2+");
+  Check(abi.msl_source.find("atomic_thread_fence(") != std::string::npos &&
+            abi.msl_source.find("simdgroup_barrier(") != std::string::npos &&
+            abi.msl_source.find("threadgroup_barrier(") == std::string::npos,
+        "ABI MSL 3.2 subgroup memory barrier emitted threadgroup_barrier");
+
+  // Also check atomic_add (OpMemoryBarrier) under TranslateSpirvToMslWithAbi.
+  const std::array atomic_code = {
+      EncodeMubuf0(0x32, 0, true, true), EncodeMubuf1(0, 0, 1),
+      EncodeSopp(0x01),
+  };
+  const auto atomic_res = RecompileForTest(atomic_code, options);
+  const auto atomic_abi = TranslateSpirvToMslWithAbi(atomic_res.spirv, abi_opts);
+  if (!atomic_abi.ok || atomic_abi.msl_source.find("atomic_thread_fence(") == std::string::npos ||
+      atomic_abi.msl_source.find("threadgroup_barrier(") != std::string::npos) {
+    std::fprintf(stderr, "Atomic ABI MSL (minor=%u):\n%s\n", atomic_abi.msl_minor,
+                 atomic_abi.msl_source.c_str());
+    Check(false, "ABI MSL 3.2 atomic OpMemoryBarrier emitted threadgroup_barrier instead of atomic_thread_fence");
+  }
+#endif
+}
+
+void TestIndirectBufferStoreSpirvAndMsl() {
+  using namespace ShaderRecompiler;
+  struct Variant {
+    uint32_t    mubuf_opcode;
+    uint32_t    components;
+    const char *ir_name;
+    const char *fn_prefix;
+  };
+  const std::array variants{
+      Variant{0x18u, 1u, "StoreBufferU8", "store_indirect_buffer_8x1"},
+      Variant{0x1au, 1u, "StoreBufferU16", "store_indirect_buffer_16x1"},
+      Variant{0x1cu, 1u, "StoreBufferU32", "store_indirect_buffer_32x1"},
+      Variant{0x1du, 2u, "StoreBufferU32x2", "store_indirect_buffer_32x2"},
+      Variant{0x1eu, 4u, "StoreBufferU32x4", "store_indirect_buffer_32x4"},
+      Variant{0x1fu, 3u, "StoreBufferU32x3", "store_indirect_buffer_32x3"},
+  };
+  const std::array<uint32_t, 4> count_buf{16u, 0u, 0u, 0u};
+  const auto count_addr = reinterpret_cast<uint64_t>(count_buf.data());
+  std::array<uint32_t, 16> user_data{};
+  user_data[0] = static_cast<uint32_t>(count_addr);
+  user_data[1] = static_cast<uint32_t>(count_addr >> 32u) | (4u << 16u);
+  user_data[2] = 4u;
+  user_data[3] = 0x00016204u;
+  user_data[4] = 0x2000u;
+  user_data[5] = 0x00140000u;
+
+  ShaderComputeInputInfo cs_info{};
+  cs_info.threads_num[0] = 64u;
+  cs_info.threads_num[1] = 1u;
+  cs_info.threads_num[2] = 1u;
+  cs_info.thread_ids_num = 1u;
+  cs_info.wave_size = 64u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.dump_ir = true;
+  options.input_info.compute = &cs_info;
+  options.user_data = user_data;
+
+#if defined(__APPLE__)
+  std::string metal_error;
+  auto backend = MetalBackend::Create(&metal_error);
+  Check(backend != nullptr, "MetalBackend::Create failed during IndirectBuffer store test");
+#endif
+
+  for (const auto &variant : variants) {
+    for (const bool glc : {false, true}) {
+      const std::array shader = {
+          EncodeVop1(0x01u, 0u, 128u),                 // v_mov_b32 v0, 0
+          EncodeVop1(0x01u, 2u, 129u),                 // v_mov_b32 v2, 1
+          EncodeVop1(0x01u, 3u, 130u),                 // v_mov_b32 v3, 2
+          EncodeVop1(0x01u, 4u, 131u),                 // v_mov_b32 v4, 3
+          EncodeVop1(0x01u, 5u, 132u),                 // v_mov_b32 v5, 4
+          EncodeMubuf0(0x0cu, 0u, true, true),         // buffer_load_dword v1, v0, s[0:3], 0 idxen glc
+          EncodeMubuf1(1u, 0u, 0u),
+          0xbf8c0000u,                                 // s_waitcnt vmcnt(0)
+          EncodeVop1(0x06u, 1u, 256u + 1u),            // v_cvt_f32_u32 v1, v1
+          EncodeVop1(0x07u, 1u, 256u + 1u),            // v_cvt_u32_f32 v1, v1
+          EncodeSMovB32(8u, 4u),                       // s8 = user_data[4] (addr lo)
+          EncodeSMovB32(9u, 5u),                       // s9 = user_data[5] (addr hi + stride)
+          EncodeVop1(0x02u, 10u, 256u + 1u),           // v_readfirstlane_b32 s10, v1 (runtime records)
+          EncodeSMovB32(11u, 255u), 0x00016204u,       // s11 = format
+          EncodeMubuf0(variant.mubuf_opcode, 0u, true, glc),
+          EncodeMubuf1(2u, 2u, 0u),                    // buffer_store_* v[2..], v0, s[8:11], 0 idxen
+          EncodeSopp(0x01u),                           // s_endpgm
+      };
+      const auto result = RecompileForTest(shader, options);
+      Check(result.program.info.uses_dma && !result.program.has_address_writes &&
+                result.ir_dump.find(variant.ir_name) != std::string::npos,
+            "IndirectBuffer store shader did not lower to expected DMA buffer store IR");
+      CheckSpirvBinaryValidates(result.spirv);
+      const auto dis = DisassembleSpirvBinary(result.spirv);
+      const std::string expected_fn =
+          std::string(variant.fn_prefix) + (glc ? "_coherent" : "");
+      Check(dis.find(expected_fn) != std::string::npos &&
+                dis.find("PhysicalStorageBuffer") != std::string::npos,
+            "IndirectBuffer store SPIR-V missing helper function or PhysicalStorageBuffer");
+#if defined(__APPLE__)
+      MetalAbiOptions abi_opts{};
+      abi_opts.use_argument_buffers = true;
+      const auto abi = TranslateSpirvToMslWithAbi(result.spirv, abi_opts);
+      Check(abi.ok && abi.uses_physical_storage_buffer,
+            "TranslateSpirvToMslWithAbi failed for IndirectBuffer store");
+      std::string pso_error;
+      auto pso = MetalComputePipeline::Compile(backend->DeviceHandle(), abi, {}, &pso_error);
+      if (pso == nullptr) {
+        std::fprintf(stderr, "IndirectBuffer store Metal compile failed (%s):\n%s\n%s\n",
+                     expected_fn.c_str(), pso_error.c_str(), abi.msl_source.c_str());
+        Check(false, "MetalComputePipeline::Compile failed for IndirectBuffer store");
+      }
+#endif
+    }
+  }
+}
+
+void TestIndirectFormattedLoadSpirvAndMsl() {
+  using namespace ShaderRecompiler;
+  const std::array<uint32_t, 4> count_buf{16u, 0u, 0u, 0u};
+  const auto count_addr = reinterpret_cast<uint64_t>(count_buf.data());
+  std::array<uint32_t, 16> user_data{};
+  user_data[0] = static_cast<uint32_t>(count_addr);
+  user_data[1] = static_cast<uint32_t>(count_addr >> 32u) | (4u << 16u);
+  user_data[2] = 4u;
+  user_data[3] = 0x00016204u;
+  user_data[4] = 0x2000u;
+  user_data[5] = 0x00140000u;
+
+  ShaderComputeInputInfo cs_info{};
+  cs_info.threads_num[0] = 64u;
+  cs_info.threads_num[1] = 1u;
+  cs_info.threads_num[2] = 1u;
+  cs_info.thread_ids_num = 1u;
+  cs_info.wave_size = 64u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.dump_ir = true;
+  options.input_info.compute = &cs_info;
+  options.user_data = user_data;
+
+#if defined(__APPLE__)
+  std::string metal_error;
+  auto backend = MetalBackend::Create(&metal_error);
+  Check(backend != nullptr, "MetalBackend::Create failed during IndirectBuffer formatted load test");
+#endif
+
+  for (const bool typed : {true, false}) {
+    const uint32_t load0 = typed ? EncodeMtbuf0(0x01u, 8u, 1u, 0u, false, true)
+                                 : (EncodeMubuf0(0x01u, 0u, false, false) | (1u << 12u));
+    const uint32_t load1 = typed ? EncodeMtbuf1(0x01u, 2u, 2u, 0u)
+                                 : EncodeMubuf1(2u, 2u, 0u);
+    const std::array shader = {
+        EncodeVop1(0x01u, 0u, 128u),             // v_mov_b32 v0, 0
+        EncodeMubuf0(0x0cu, 0u, true, false),    // buffer_load_dword v1, v0, s[0:3], 0 idxen
+        EncodeMubuf1(1u, 0u, 0u),
+        0xbf8c0000u,                             // s_waitcnt vmcnt(0)
+        EncodeVop1(0x06u, 1u, 256u + 1u),        // v_cvt_f32_u32 v1, v1
+        EncodeVop1(0x07u, 1u, 256u + 1u),        // v_cvt_u32_f32 v1, v1
+        EncodeSMovB32(8u, 4u),                   // s8 = user_data[4]
+        EncodeSMovB32(9u, 5u),                   // s9 = user_data[5]
+        EncodeVop1(0x02u, 10u, 256u + 1u),       // v_readfirstlane_b32 s10, v1 (runtime records)
+        EncodeSMovB32(11u, 255u), 0x00018504u,   // s11 = k16_16SNorm (24) / identity XYZW
+        load0,
+        load1,                                   // {t,}buffer_load_format_xy v[2:3], v0, s[8:11], 0 offen
+        0xbf8c0000u,                             // s_waitcnt vmcnt(0)
+        EncodeMubuf0(0x1du, 0u, true, false),    // buffer_store_dwordx2 v[2:3], v0, s[0:3], 0 idxen
+        EncodeMubuf1(2u, 0u, 0u),
+        EncodeSopp(0x01u),                       // s_endpgm
+    };
+    const auto result = RecompileForTest(shader, options);
+    Check(result.program.info.uses_dma &&
+              result.ir_dump.find("LoadBufferU32x2") != std::string::npos,
+          "IndirectBuffer formatted load shader did not lower to LoadBufferU32x2 with DMA");
+    CheckSpirvBinaryValidates(result.spirv);
+    const auto dis = DisassembleSpirvBinary(result.spirv);
+    const bool has_conv = dis.find("convert_indirect_buffer_format") != std::string::npos;
+    Check(dis.find("PhysicalStorageBuffer") != std::string::npos && has_conv == !typed,
+          "IndirectBuffer formatted load SPIR-V helper presence mismatch");
+#if defined(__APPLE__)
+    MetalAbiOptions abi_opts{};
+    abi_opts.use_argument_buffers = true;
+    const auto abi = TranslateSpirvToMslWithAbi(result.spirv, abi_opts);
+    Check(abi.ok && abi.uses_physical_storage_buffer,
+          "TranslateSpirvToMslWithAbi failed for IndirectBuffer formatted load");
+    std::string pso_error;
+    auto pso = MetalComputePipeline::Compile(backend->DeviceHandle(), abi, {}, &pso_error);
+    if (pso == nullptr) {
+      std::fprintf(stderr, "IndirectBuffer formatted load Metal compile failed (%s):\n%s\n%s\n",
+                   typed ? "typed" : "untyped", pso_error.c_str(), abi.msl_source.c_str());
+      Check(false, "MetalComputePipeline::Compile failed for IndirectBuffer formatted load");
+    }
+#endif
+  }
+}
+
+void TestRectListSpirvAndMslCorners() {
+  ShaderRecompiler::IR::CompiledShaderInfo ps_prog{};
+  ps_prog.info.inputs.push_back(
+      {ShaderRecompiler::IR::StageInputKind::Parameter, 0, 4, "in_param_0"});
+
+  ShaderVertexInputInfo vs_info{};
+  ShaderRecompiler::IR::CompiledShaderInfo vs_prog{.param_export_mask = 1u};
+  ShaderRecompiler::IR::ResourceSnapshot empty_snapshot;
+  vs_info.stage.program = &vs_prog;
+  vs_info.stage.resources = &empty_snapshot;
+
+  ShaderPixelInputInfo ps_info{};
+  ps_info.parameter_mode = ShaderPixelParameterMode::Rectangle;
+  ps_info.input_num = 1;
+  ps_info.interpolator_settings[0] = 0;
+  ps_info.stage.program = &ps_prog;
+  ps_info.stage.resources = &empty_snapshot;
+
+  const auto shaders = BuildRectListShaders(vs_info, &ps_info);
+  CheckSpirvBinaryValidates(shaders.control);
+  CheckSpirvBinaryValidates(shaders.evaluation);
+
+  const auto control_dis = DisassembleSpirvBinary(shaders.control);
+  Check(control_dis.find("OpDot") != std::string::npos &&
+            control_dis.find("OpFDiv") != std::string::npos,
+        "RectList TCS SPIR-V must include projective divide and geometric cos^2 fallback");
+
+  const auto pos_only = BuildRectListShaders(vs_info, nullptr);
+  CheckSpirvBinaryValidates(pos_only.control);
+  CheckSpirvBinaryValidates(pos_only.evaluation);
+}
+
 #include "ShaderRayTracingTests.inc"
 
 } // namespace
@@ -16491,6 +17941,8 @@ int main() {
   TestNewShaderRecompilerVop1SdwaBfrev();
   TestNewShaderRecompilerVop1SdwaNotDestination();
   TestVop2SdwaMulI24Destination();
+  TestVop3F16InterpolationAndMetalSplit();
+  TestPackedF16HalfInterpolationVulkanAndMetal();
   TestNewShaderRecompilerScalarMemoryBindingDomains();
   // Opcode semantics and optimized SPIR-V are exercised by
   // ShaderRecompilerComputeTests; keep the distinct decoder contract checks
@@ -16502,6 +17954,10 @@ int main() {
   TestDsFloatMinMaxDecoder();
   TestNewShaderDecoderArchitecture();
   TestImageAddressOperands();
+  TestIndirectImageQueryAndAtomicSpirv();
+  TestVectorBankAndConstPropBounded();
+  TestCoalescedLargeIndirectImageTableSpirv();
+  TestLinearGatherLodSpirv();
   TestSopkCompareImmediateExtension();
   TestNativeStoreCompletion();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
@@ -16574,12 +18030,14 @@ int main() {
   TestNewShaderRecompilerBufferLoadsGuardedByExec();
   TestNewShaderRecompilerBufferAtomicsGuardedByBounds();
   TestCapturedBufferAtomicsX2();
+  TestEmulatedInt64AtomicsForMetal();
   TestDisabledDebugBranches();
   TestNewShaderRecompilerPixelImageSampleLodSelection();
   TestNewShaderRecompilerBranchConditionForms();
   TestNewShaderRecompilerSetpcBranch();
   TestGraphicsComputeGetreg();
   TestMemoryFedScalarLeafCall();
+  TestScalarShaderMultiCallLoopWithSharedLeaf();
   TestFusedShaderHandoffPreservesRegisters();
   TestMeshExportStorage();
   TestMergedShaderUserDataSnapshot();
@@ -16623,6 +18081,7 @@ int main() {
   TestImmutableDescriptorPredicate();
   TestTypedDescriptorRealCarryAndScalarLoads();
   TestSrtWalkerRealSmemTranslation();
+  TestSrtWalkerRealSmemNullRootJit();
   TestSrtWalkerVccBaseTranslation();
   TestSrtWalkerRealSBufferTranslation();
   TestScalarMemorySourcesCapturedBeforeWrites();
@@ -16644,9 +18103,15 @@ int main() {
   TestCapturedBufferStoreShortD16HiDecode();
   TestCapturedBufferStoreFormatD16HiXDecode();
   TestCapturedBufferStoreD16XyzwDecode();
+  TestMubufD16FamilyDecodeAndTranslate();
   TestNewShaderRecompilerUnsupportedMemoryDecode();
 
   TestNewShaderRecompilerVop3LaneReadDestinationEncoding();
+  TestIntegerMrtExportFormats();
+  TestMetalSubgroupMemoryBarrierTranslation();
+  TestIndirectBufferStoreSpirvAndMsl();
+  TestIndirectFormattedLoadSpirvAndMsl();
+  TestRectListSpirvAndMslCorners();
 
   return 0;
 }

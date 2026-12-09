@@ -13,6 +13,7 @@
 
 namespace Libs::Graphics {
 
+class MetalCommandSession;
 struct GraphicContext;
 
 struct StencilOps {
@@ -94,6 +95,10 @@ struct DynamicState {
 
 	/// Commits the dynamic state to the provided command buffer.
 	void Commit(const GraphicContext& graphics, vk::CommandBuffer cmdbuf);
+#if defined(__APPLE__)
+	void CommitMetal(const GraphicContext& graphics, MetalCommandSession& session,
+	                 uint32_t rp_width, uint32_t rp_height);
+#endif
 
 	/// Invalidates all dynamic state to be flushed into the next command buffer.
 	void Invalidate() { std::memset(&dirty_state, 0xFF, sizeof(dirty_state)); }

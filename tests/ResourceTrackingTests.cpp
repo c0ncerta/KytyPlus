@@ -5025,6 +5025,69 @@ void TestSampleAdjustSamplerScratch() {
                 "SampleAdjust canonicalization discarded border-mode bits");
 }
 
+void TestSampleAdjustTableSampler() {
+  const auto run = [](bool with_scratch, uint32_t sample_flags) {
+    Fixture fixture(ShaderType::Pixel);
+    const auto table = fixture.Buffer(
+        {fixture.UserData(0u), fixture.UserData(1u), fixture.UserData(2u),
+         fixture.UserData(3u)},
+        0x2c0u);
+    const auto lane = fixture.Emit(ValueOpcode::LaneId);
+    const auto selector = fixture.Emit(ValueOpcode::BitwiseAnd32,
+                                       {lane, Value(3u)});
+    const auto byte_offset = fixture.Emit(ValueOpcode::ShiftLeftLogical32,
+                                          {selector, Value(4u)});
+    std::array<Value, 4> sampler_words{};
+    for (uint32_t dword = 0; dword < 4u; ++dword) {
+      MemoryInfo scalar;
+      scalar.kind = ResourceKind::ScalarBuffer;
+      scalar.offset = dword * sizeof(uint32_t);
+      sampler_words[dword] = fixture.Emit(ValueOpcode::ReadConstBuffer,
+                                          {table, byte_offset},
+                                          fixture.AddMemory(scalar, 0x304u));
+    }
+    if (with_scratch) {
+      const auto active = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
+      const auto bit = fixture.Emit(ValueOpcode::SelectU32,
+                                    {active, Value(1u), Value(0u)});
+      const auto scratch = fixture.Emit(ValueOpcode::ShiftLeftLogical32,
+                                        {bit, Value(12u)});
+      sampler_words[3] = fixture.Emit(ValueOpcode::BitwiseOr32,
+                                      {sampler_words[3], scratch});
+    }
+    const auto sampler = fixture.Sampler(sampler_words, 0x318u);
+    const auto image = fixture.Image(
+        {fixture.UserData(4u), fixture.UserData(5u), fixture.UserData(6u),
+         fixture.UserData(7u), fixture.UserData(8u), fixture.UserData(9u),
+         fixture.UserData(10u), fixture.UserData(11u)},
+        0x318u);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Image;
+    memory.image_dimension = Decoder::ImageDimension::Dim2D;
+    memory.image_sample_flags = sample_flags;
+    fixture.Emit(ValueOpcode::ImageSampleRaw,
+                 {image, sampler, fixture.ImageAddress(), Value(true)},
+                 fixture.AddMemory(memory, 0x318u));
+    return fixture;
+  };
+
+  for (const bool with_scratch : {false, true}) {
+    auto fixture = run(with_scratch, Decoder::ImageSampleFlagAdjust);
+    fixture.PlanAndTrack();
+    Check(fixture.program.info.samplers.size() == 1u,
+          "SampleAdjust table sampler did not resolve to one sampler root");
+    const auto source = fixture.program.info.samplers[0].source;
+    const auto &indirect = fixture.program.descriptor_sources[source].indirect_descriptor;
+    Check(indirect.has_value() && indirect->table_scalar &&
+              indirect->table_stride == 16u && indirect->table_maximum == 3u,
+          "SampleAdjust table sampler lost scalar table metadata");
+  }
+
+  auto rejected = run(true, 0u);
+  CheckFatal([&] { rejected.PlanAndTrack(); }, "not a valid runtime value",
+             "ordinary table sampling accepted SampleAdjust scratch");
+}
+
 void TestFmaskLoadSpecialization() {
   namespace Prospero = Libs::Graphics::Prospero;
   Fixture fixture;
@@ -5148,13 +5211,16 @@ void TestGatherLodSamplerValidation() {
       user_data[9] = 0xfff000u;
       constexpr std::array sampler_controls{
           0u, 0x4001u, 1u << 26u, (1u << 26u) | 256u,
-          (1u << 26u) | (1u << 14u), 2u << 26u, 3u << 26u};
+          (1u << 26u) | (1u << 14u), 2u << 26u, 0x0a500000u,
+          (2u << 26u) | (1u << 28u), (2u << 26u) | 256u,
+          (2u << 26u) | (1u << 14u), 3u << 26u};
       for (const auto control : sampler_controls) {
         user_data[10] = control;
         ResourceSnapshot snapshot;
         ResourceSpecialization specialization;
-        const bool supported = !explicit_lod || (control >> 26u) == 0 ||
-                               control == (1u << 26u);
+        const auto filter = (control >> 26u) & 3u;
+        const bool supported = !explicit_lod || filter == 0 ||
+                               (filter <= 2u && (control & 0xfffffu) == 0u);
         Check(MaterializeResources(plan, {.user_data = user_data}, snapshot,
                                    specialization) == supported,
               "explicit gather accepted an unsupported sampler or rejected a valid one");
@@ -5447,6 +5513,172 @@ void TestWritableDescriptorPhi() {
             fixture.program.info.buffers.empty() &&
             fixture.program.descriptor_sources.empty(),
         "control-dependent writable descriptor phi was not rejected transactionally");
+}
+
+void TestSrtConditionWritableDescriptorPhi() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  auto fixture = std::make_unique<Fixture>();
+  auto& f = *fixture;
+  auto* entry = f.block;
+  auto* taken = f.AddBlock();
+  auto* merge = f.AddBlock();
+  auto* chained_taken = f.AddBlock();
+  auto* chained_merge = f.AddBlock();
+
+  entry->AddBranch(taken);
+  entry->AddBranch(merge);
+  entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                       .true_block = taken, .false_block = merge};
+  taken->AddBranch(merge);
+  taken->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+  merge->AddBranch(chained_taken);
+  merge->AddBranch(chained_merge);
+  merge->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                       .true_block = chained_taken, .false_block = chained_merge};
+  chained_taken->AddBranch(chained_merge);
+  chained_taken->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = chained_merge};
+  chained_merge->terminator.kind = CFG::TerminatorKind::Return;
+
+  const auto srt = f.Address(f.UserData(0), f.UserData(1));
+  const auto flags = f.Emit(
+      ValueOpcode::LoadAddressU32, {srt, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = 0u}, 16u), entry);
+  const auto bit4 = f.Emit(ValueOpcode::BitwiseAnd32, {Value(0x10u), flags}, 0, entry);
+  const auto has_bit4 = f.Emit(ValueOpcode::INotEqual32, {Value(0u), bit4}, 0, entry);
+  const auto not_bit4 = f.Emit(ValueOpcode::LogicalNot, {has_bit4}, 0, entry);
+  const auto cond_ref = f.Emit(ValueOpcode::ConditionRef, {not_bit4},
+                               CFG::BranchCondition::SccZero, entry);
+  entry->condition = f.Emit(ValueOpcode::LogicalNot, {cond_ref}, 0, entry);
+
+  f.block = taken;
+  const auto low_word = f.Emit(
+      ValueOpcode::LoadAddressU32, {srt, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = 4u}, 32u));
+  const auto high_word = f.Emit(
+      ValueOpcode::LoadAddressU32, {srt, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = 8u}, 36u));
+  const auto sum_lo = f.Emit(ValueOpcode::IAddCarry32, {low_word, f.UserData(2)});
+  const auto add_lo = f.Emit(ValueOpcode::CompositeExtractU32x2, {sum_lo, Value(0u)});
+  const auto carry_u32 = f.Emit(ValueOpcode::CompositeExtractU32x2, {sum_lo, Value(1u)});
+  const auto carry_nz = f.Emit(ValueOpcode::INotEqual32, {carry_u32, Value(0u)});
+  const auto carry = f.Emit(ValueOpcode::SelectU32, {carry_nz, Value(1u), Value(0u)});
+  const auto sum_hi0 = f.Emit(ValueOpcode::IAddCarry32, {high_word, f.UserData(3)});
+  const auto sum_hi1 = f.Emit(ValueOpcode::IAddCarry32,
+                              {f.Emit(ValueOpcode::CompositeExtractU32x2, {sum_hi0, Value(0u)}), carry});
+  const auto add_hi = f.Emit(ValueOpcode::CompositeExtractU32x2, {sum_hi1, Value(0u)});
+
+  f.block = merge;
+  auto& phi_lo = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+  phi_lo.AddPhiOperand(entry, Value(0u));
+  phi_lo.AddPhiOperand(taken, add_lo);
+  auto& phi_hi = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+  phi_hi.AddPhiOperand(entry, Value(0u));
+  phi_hi.AddPhiOperand(taken, add_hi);
+  const auto bit5 = f.Emit(ValueOpcode::BitwiseAnd32, {Value(0x20u), flags}, 0, merge);
+  merge->condition = f.Emit(ValueOpcode::INotEqual32, {Value(0u), bit5}, 0, merge);
+
+  f.block = chained_taken;
+  const auto override_lo = f.Emit(
+      ValueOpcode::LoadAddressU32, {srt, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = 16u}, 64u));
+
+  f.block = chained_merge;
+  auto& chained_lo = chained_merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+  chained_lo.AddPhiOperand(merge, Value(&phi_lo));
+  chained_lo.AddPhiOperand(chained_taken, override_lo);
+  const auto records = f.Emit(
+      ValueOpcode::LoadAddressU32, {srt, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = 12u}, 80u), chained_merge);
+  const auto word1 = f.Emit(ValueOpcode::BitwiseOr32, {Value(&phi_hi), Value(0x00040000u)}, 0, chained_merge);
+  const auto lane = f.Emit(ValueOpcode::LaneId, {}, 0, chained_merge);
+  const auto handle = f.Buffer({Value(&chained_lo), word1, records, Value(0x00016204u)}, 100u);
+  f.Emit(ValueOpcode::BufferAtomicIAdd32,
+         {handle, lane, Value(0u), Value(0u), Value(1u), Value(true)},
+         f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 104u), chained_merge);
+
+  f.PlanAndTrack();
+  auto plan = ExtractResourcePlan(fixture->program);
+  Check(plan.capture_specialization_reads && !fixture->program.has_address_writes &&
+            plan.info.buffers.size() == 1u && plan.info.buffers[0].written,
+        "SRT-conditioned writable descriptor phi lost overlap capture or write tracking");
+
+  LinearTestMemory memory;
+  std::array<uint32_t, 4> user_data{
+      static_cast<uint32_t>(memory.base), 0u, 0x00400000u, 1u};
+  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
+                     .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+
+  const auto expect_words = [&](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    return snapshot.buffers[0].dwords[0] == w0 && snapshot.buffers[0].dwords[1] == w1 &&
+           snapshot.buffers[0].dwords[2] == w2 && snapshot.buffers[0].dwords[3] == w3;
+  };
+
+  memory.words[0] = 0u;
+  memory.words[3] = 0u;
+  memory.fail_address = memory.base + 4u;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            expect_words(0u, 0x00040000u, 0u, 0x00016204u) &&
+            std::ranges::find(snapshot.specialization_reads, std::pair{memory.base, uint64_t{4u}}) !=
+                snapshot.specialization_reads.end(),
+        "SRT-conditioned writable phi read the untaken arm or omitted condition overlap read");
+
+  memory.fail_address = UINT64_MAX;
+  memory.words[0] = 0x10u;
+  memory.words[1] = 0xffd00000u;
+  memory.words[2] = 0u;
+  memory.words[3] = 32u;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            expect_words(0x00100000u, 0x00040002u, 32u, 0x00016204u),
+        "SRT-conditioned writable phi lost carry propagation");
+
+  memory.words[0] = 0x20u;
+  memory.words[4] = 0x00800000u;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            expect_words(0x00800000u, 0x00040000u, 32u, 0x00016204u),
+        "chained SRT-conditioned writable phi failed to resolve nested arm");
+
+  SrtRuntime unverified = runtime;
+  unverified.read_specialization_memory = nullptr;
+  Check(!MaterializeResources(plan, unverified, snapshot, specialization),
+        "SRT-conditioned writable phi bypassed specialization-memory overlap tracking");
+
+  Fixture prior_write;
+  auto* prior_entry = prior_write.block;
+  auto* prior_taken = prior_write.AddBlock();
+  auto* prior_merge = prior_write.AddBlock();
+  prior_entry->AddBranch(prior_taken);
+  prior_entry->AddBranch(prior_merge);
+  prior_entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                             .true_block = prior_taken, .false_block = prior_merge};
+  prior_taken->AddBranch(prior_merge);
+  prior_taken->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = prior_merge};
+  prior_merge->terminator.kind = CFG::TerminatorKind::Return;
+  const auto prior_srt = prior_write.Address(prior_write.UserData(0), prior_write.UserData(1));
+  const auto prior_flag = prior_write.Emit(
+      ValueOpcode::LoadAddressU32, {prior_srt, Value(0u), Value(0u), Value(true)},
+      prior_write.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = 0u}, 16u),
+      prior_entry);
+  prior_entry->condition = prior_write.Emit(ValueOpcode::INotEqual32, {prior_flag, Value(0u)}, 0,
+                                            prior_entry);
+  const auto prior_dst = prior_write.Buffer({Value(0x3000u), Value(4u << 16u), Value(16u), Value(0x16204u)},
+                                            24u);
+  prior_write.Emit(ValueOpcode::StoreBufferU32,
+                   {prior_dst, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+                   prior_write.AddMemory({.kind = ResourceKind::Buffer}, 28u),
+                   prior_entry);
+  prior_write.block = prior_merge;
+  auto& bad_phi = prior_merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+  bad_phi.AddPhiOperand(prior_entry, Value(0u));
+  bad_phi.AddPhiOperand(prior_taken, Value(0x4000u));
+  prior_write.Emit(
+      ValueOpcode::StoreBufferU32,
+      {prior_write.Buffer({Value(&bad_phi), Value(4u << 16u), Value(16u), Value(0x16204u)}, 40u),
+       Value(0u), Value(0u), Value(0u), Value(2u), Value(true)},
+      prior_write.AddMemory({.kind = ResourceKind::Buffer}, 44u), prior_merge);
+  CheckFatal([&] { prior_write.PlanAndTrack(); }, "not a valid runtime value",
+             "SRT-conditioned phi accepted a condition preceded by a shader memory write");
 }
 
 void TestBoundedFormattedBufferStore() {
@@ -6098,6 +6330,358 @@ void TestGpuSelectedBufferRecords() {
   }
   CheckFatal([] { MakeBufferRecordFixture(1u, false, true, 0u, true); },
              "not a valid runtime value", "split dynamic descriptor offsets lost independent U32 wrapping");
+}
+
+void TestUnboundedBufferDescriptorHeap() {
+  namespace Prospero = Libs::Graphics::Prospero;
+  using Libs::Graphics::DstSel;
+  auto fixture = std::make_unique<Fixture>();
+  auto& f = *fixture;
+  std::array<Value, 4> table_words, selector_words;
+  for (uint32_t word = 0; word < 4u; ++word) {
+    table_words[word] = f.UserData(word);
+    selector_words[word] = f.UserData(4u + word);
+  }
+  const auto table = f.Buffer(table_words);
+  const auto lane = f.Emit(ValueOpcode::LaneId);
+  const auto index = f.Emit(ValueOpcode::LoadBufferU32,
+      {f.Buffer(selector_words), lane, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x1bcu));
+  const auto key = f.Emit(ValueOpcode::ReadLane, {index, Value(0u)});
+  const auto offset = f.Emit(ValueOpcode::IMul32, {key, Value(16u)});
+  std::array<Value, 4> words;
+  for (uint32_t word = 0; word < 4u; ++word) {
+    words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+        f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = word * 4u,
+                     .component_index = word, .component_count = 4u}, 0x1808u));
+  }
+  const auto loaded = f.Emit(ValueOpcode::LoadBufferU32x2,
+      {f.Buffer(words), lane, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::Buffer,
+                   .data_dwords = 2u,
+                   .data_bits = 16u,
+                   .component_count = 4u,
+                   .formatted = true, .idxen = true}, 0x1914u));
+  f.Emit(ValueOpcode::ReferenceU32,
+      {f.Emit(ValueOpcode::CompositeExtractU32x2, {loaded, Value(0u)})});
+  f.PlanAndTrack();
+
+  const auto plan = ExtractResourcePlan(fixture->program);
+  uint32_t root = UINT32_MAX;
+  for (uint32_t resource = 0; resource < plan.info.buffers.size(); ++resource) {
+    const auto& source = plan.descriptor_sources[plan.info.buffers[resource].source];
+    if (!source.indirect_descriptor) continue;
+    const auto& indirect = *source.indirect_descriptor;
+    Check(indirect.table_scalar && indirect.table_stride == 16u && !indirect.table_maximum &&
+              indirect.key_count.IsEmpty() && indirect.table_record_bytes == 0u && !indirect.pointer_table,
+          "unbounded 4-DWORD buffer heap lost its scalar stride-16 indirect form");
+    root = resource;
+  }
+  Check(root != UINT32_MAX, "unbounded 4-DWORD buffer heap produced no indirect root");
+
+  constexpr uint32_t kTableOffset = 256u;
+  constexpr uint32_t kRecords = 196608u; // 3 MiB heap (> MaxIndirectDescriptorProbes).
+  LinearTestMemory memory;
+  memory.words.assign((kTableOffset + kRecords * 16u) / 4u, 0u);
+  const auto write_slot = [&](uint32_t slot, uint32_t base_addr) {
+    const auto at = (kTableOffset + slot * 16u) / 4u;
+    memory.words[at + 0u] = base_addr;
+    memory.words[at + 1u] = 8u << 16u;
+    memory.words[at + 2u] = 16u;
+    memory.words[at + 3u] = (static_cast<uint32_t>(Prospero::BufferFormat::k16_16_16_16Float) << 12u) |
+                            DstSel(4, 5, 6, 1);
+  };
+  write_slot(0u, 0x100000u);
+  // Heterogeneous unrelated descriptors inside the same shared global heap must be ignored.
+  memory.words[(kTableOffset + 2u * 16u) / 4u + 0u] = 0x4ae00000u;
+  memory.words[(kTableOffset + 2u * 16u) / 4u + 1u] = 0x00010080u;
+  memory.words[(kTableOffset + 2u * 16u) / 4u + 2u] = 0x0ae00000u;
+  memory.words[(kTableOffset + 2u * 16u) / 4u + 3u] = 0x30005004u; // oob=3 raw byte V#.
+  memory.words[(kTableOffset + 3u * 16u) / 4u + 0u] = 0x12340000u;
+  memory.words[(kTableOffset + 3u * 16u) / 4u + 1u] = 0x00080000u;
+  memory.words[(kTableOffset + 3u * 16u) / 4u + 2u] = 0x00000010u;
+  memory.words[(kTableOffset + 3u * 16u) / 4u + 3u] = 0xc0005204u; // Non-buffer Type() != 0.
+  write_slot(65535u, 0x110000u);
+  write_slot(100000u, 0x100000u); // Deduplicated against slot 0.
+  write_slot(196607u, 0x120000u);
+
+  std::array<uint32_t, 8> user_data{
+      uint32_t(memory.base) + kTableOffset, 16u << 16u, kRecords, 0x5204u,
+      uint32_t(memory.base), 4u << 16u, 64u, 0x5204u};
+  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
+                     .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "unbounded 196608-entry 4-DWORD buffer descriptor heap failed materialization");
+  Check(memory.reads == 1u, "unbounded 4-DWORD buffer heap did not use a single bulk table read");
+  Check(snapshot.buffers.size() == plan.info.buffers.size() + 3u,
+        "unbounded 4-DWORD buffer heap failed to intern/deduplicate valid candidates");
+  const auto mapping = specialization.buffers[root].indirect_mapping_offset;
+  Check(specialization.buffers[root].indirect_search_iterations == 0u &&
+            snapshot.flattened_srt[mapping] == kRecords &&
+            snapshot.flattened_srt[mapping + 1u + 0u] == 1u &&
+            snapshot.flattened_srt[mapping + 1u + 65535u] == 2u &&
+            snapshot.flattened_srt[mapping + 1u + 100000u] == 1u &&
+            snapshot.flattened_srt[mapping + 1u + 196607u] == 3u &&
+            snapshot.flattened_srt[mapping + 1u + 1u] == 0u &&
+            snapshot.flattened_srt[mapping + 1u + 2u] == 0u &&
+            snapshot.flattened_srt[mapping + 1u + 3u] == 0u,
+        "unbounded 4-DWORD buffer heap lost dense row indexing");
+
+  // Reject absurd heaps above the 64 MiB safety cap before attempting any read.
+  user_data[2] = 5u * 1024u * 1024u; // 80 MiB at stride 16.
+  memory.reads = 0u;
+  Check(!MaterializeResources(plan, runtime, snapshot, specialization) && memory.reads == 0u,
+        "oversized >64 MiB buffer heap was not rejected before reading");
+}
+
+void TestIndirectFormattedRawBoundsRead() {
+  namespace Prospero = Libs::Graphics::Prospero;
+  using Libs::Graphics::DstSel;
+  auto make = [](bool write_access) {
+    auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    std::array<Value, 4> table_words, selector_words;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      table_words[word] = f.UserData(word);
+      selector_words[word] = f.UserData(4u + word);
+    }
+    const auto table = f.Buffer(table_words);
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto selector = f.Emit(ValueOpcode::LoadBufferU32,
+        {f.Buffer(selector_words), lane, Value(0u), Value(0u), Value(true)},
+        f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x100u));
+    const auto key = f.Emit(ValueOpcode::ReadFirstLane, {selector, Value(true)});
+    const auto offset = f.Emit(ValueOpcode::IMul32, {key, Value(120u)});
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+          f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = 8u + word * 4u,
+                       .component_index = word, .component_count = 4u}, 0x140u));
+    }
+    const auto handle = f.Buffer(words);
+    if (write_access) {
+      const auto data = f.Emit(ValueOpcode::CompositeConstructU32x4,
+          {Value(7u), Value(7u), Value(7u), Value(7u)});
+      f.Emit(ValueOpcode::StoreBufferU32x4,
+             {handle, lane, Value(0u), Value(0u), data, Value(true)},
+             f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 4u, .data_bits = 32u,
+                          .component_count = 4u, .formatted = true, .idxen = true}, 0x180u));
+    } else {
+      const auto loaded = f.Emit(ValueOpcode::LoadBufferU32x3,
+          {handle, lane, Value(0u), Value(0u), Value(true)},
+          f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 3u, .data_bits = 32u,
+                       .component_count = 3u, .formatted = true, .idxen = true}, 0x180u));
+      f.Emit(ValueOpcode::ReferenceU32,
+          {f.Emit(ValueOpcode::CompositeExtractU32x3, {loaded, Value(0u)})});
+    }
+    f.PlanAndTrack();
+    return fixture;
+  };
+
+  auto fixture = make(false);
+  const auto plan = ExtractResourcePlan(fixture->program);
+  uint32_t root = UINT32_MAX;
+  for (uint32_t resource = 0; resource < plan.info.buffers.size(); ++resource) {
+    const auto& source = plan.descriptor_sources[plan.info.buffers[resource].source];
+    if (source.indirect_descriptor) {
+      root = resource;
+    }
+  }
+  Check(root != UINT32_MAX, "formatted indirect record missed its indirect buffer root");
+
+  LinearTestMemory memory;
+  constexpr uint32_t kTableOffset = 256u;
+  const uint32_t first = (kTableOffset + 8u) / 4u;
+  // Exact 1-record 120-byte struct with k8UInt, stride=1, OOB_SELECT=3 at +0x8.
+  memory.words[first + 0u] = 0x7480d000u;
+  memory.words[first + 1u] = 0x00010804u;
+  memory.words[first + 2u] = 0x00000198u;
+  memory.words[first + 3u] = 0x30005004u;
+
+  std::array<uint32_t, 8> user_data{
+      uint32_t(memory.base) + kTableOffset, 120u << 16u, 1u, 0x5204u,
+      uint32_t(memory.base), 4u << 16u, 64u, 0x5204u};
+  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
+                     .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
+  const auto child = plan.info.buffers.size();
+  Check(materialize() && snapshot.buffers.size() == child + 1u &&
+            specialization.buffers[child].indirect_root == root &&
+            specialization.buffers[child].descriptor_format == Prospero::BufferFormat::k8UInt &&
+            specialization.buffers[child].packed_stride == 1u &&
+            specialization.buffers[child].descriptor_swizzle == DstSel(4, 0, 0, 0) &&
+            !specialization.buffers[child].zero_stride_oob &&
+            snapshot.flattened_srt[specialization.buffers[root].indirect_mapping_offset + 1u] == 1u,
+        "indexed formatted read rejected valid OOB_SELECT=3 descriptor");
+
+  // NumRecords < format.byte_size is completely out of bounds in OOB_SELECT=3 mode.
+  const auto rgba16 = (uint32_t(Prospero::BufferFormat::k16_16_16_16Float) << 12u) | DstSel(4, 5, 6, 1);
+  memory.words[first + 1u] = 8u << 16u;
+  memory.words[first + 2u] = 4u;
+  memory.words[first + 3u] = (3u << 28u) | rgba16;
+  Check(materialize() && snapshot.buffers.size() == child + 1u &&
+            specialization.buffers[child].packed_stride == 0u &&
+            snapshot.buffers[child].dwords[2] == 0u &&
+            specialization.buffers[child].descriptor_format == Prospero::BufferFormat::k16_16_16_16Float &&
+            specialization.buffers[child].descriptor_swizzle == DstSel(4, 5, 6, 1) &&
+            !specialization.buffers[child].zero_stride_oob,
+        "under-sized OOB_SELECT=3 formatted candidate did not normalize to empty OOB");
+
+  // Zero-stride OOB_SELECT=3 loads byte 0 in hardware and must not silently become empty OOB.
+  memory.words[first + 1u] = 0u;
+  memory.words[first + 2u] = 16u;
+  Check(!materialize(), "zero-stride OOB_SELECT=3 formatted candidate became empty or bypassed alignment");
+
+  // OOB_SELECT=1 and OOB_SELECT=2 remain unsupported on indexed formatted buffers.
+  memory.words[first + 1u] = 8u << 16u;
+  for (const uint32_t oob : {1u, 2u}) {
+    memory.words[first + 3u] = (oob << 28u) | rgba16;
+    Check(!materialize(), "indexed formatted read accepted unsupported OOB_SELECT=1 or 2");
+  }
+
+  // Indexed formatted writes must continue to reject OOB_SELECT=3.
+  auto write_fixture = make(true);
+  const auto write_plan = ExtractResourcePlan(write_fixture->program);
+  memory.words[first + 1u] = 8u << 16u;
+  memory.words[first + 2u] = 16u;
+  memory.words[first + 3u] = (3u << 28u) | (uint32_t(Prospero::BufferFormat::k16_16_16_16Float) << 12u) |
+                             DstSel(4, 5, 6, 7);
+  Check(!MaterializeResources(write_plan, runtime, snapshot, specialization),
+        "indexed formatted store accepted OOB_SELECT=3 raw byte bounds");
+}
+
+void TestIndirectBufferStores() {
+  const auto make = [](bool formatted_store, bool typed_store) {
+    auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const std::array<Value, 4> count_words{
+        f.UserData(0), f.UserData(1), Value(1u), Value(0x00016204u)};
+    const auto loaded = f.Emit(ValueOpcode::LoadBufferU32,
+        {f.Buffer(count_words), Value(0u), Value(0u), Value(0u), Value(true)},
+        f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x40u));
+    const auto records = f.Emit(ValueOpcode::ReadFirstLane, {loaded, Value(true)});
+    const auto word1 = f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(5), Value(0x00140000u)});
+    const auto descriptor = f.Buffer({f.UserData(4), word1, records, Value(0x00016204u)});
+    if (formatted_store || typed_store) {
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {descriptor, lane, Value(0u), Value(0u), Value(1u), Value(true)},
+             f.AddMemory({.kind = ResourceKind::Buffer, .typed = typed_store,
+                          .formatted = formatted_store, .idxen = true}, 0x80u));
+      return fixture;
+    }
+    const auto v2 = f.Emit(ValueOpcode::CompositeConstructU32x2, {Value(1u), Value(2u)});
+    const auto v3 = f.Emit(ValueOpcode::CompositeConstructU32x3, {Value(1u), Value(2u), Value(3u)});
+    const auto v4 = f.Emit(ValueOpcode::CompositeConstructU32x4,
+                           {Value(1u), Value(2u), Value(3u), Value(4u)});
+    const auto u8 = Value(uint8_t{0xabu});
+    const auto u16 = Value(uint16_t{0xcdefu});
+    for (const bool coherent : {false, true}) {
+      f.Emit(ValueOpcode::StoreBufferU8,
+             {descriptor, Value(0u), lane, Value(0u), u8, Value(true)},
+             f.AddMemory({.kind = ResourceKind::Buffer, .data_bits = 8u,
+                          .offen = true, .coherent = coherent}, 0x90u));
+      f.Emit(ValueOpcode::StoreBufferU16,
+             {descriptor, Value(0u), lane, Value(0u), u16, Value(true)},
+             f.AddMemory({.kind = ResourceKind::Buffer, .data_bits = 16u,
+                          .offen = true, .coherent = coherent}, 0xa0u));
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {descriptor, lane, Value(0u), Value(0u), Value(7u), Value(true)},
+             f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true, .coherent = coherent},
+                         0xb0u));
+      f.Emit(ValueOpcode::StoreBufferU32x2,
+             {descriptor, lane, Value(0u), Value(0u), v2, Value(true)},
+             f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 2u,
+                          .component_count = 2u, .idxen = true, .coherent = coherent},
+                         0xc0u));
+      f.Emit(ValueOpcode::StoreBufferU32x3,
+             {descriptor, lane, Value(0u), Value(0u), v3, Value(true)},
+             f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 3u,
+                          .component_count = 3u, .idxen = true, .coherent = coherent},
+                         0xd0u));
+      f.Emit(ValueOpcode::StoreBufferU32x4,
+             {descriptor, lane, Value(0u), Value(0u), v4, Value(true)},
+             f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 4u,
+                          .component_count = 4u, .idxen = true, .coherent = coherent},
+                         0xe0u));
+    }
+    return fixture;
+  };
+
+  auto valid = make(false, false);
+  valid->PlanAndTrack();
+  uint32_t indirect_stores = 0u;
+  for (const auto* block : valid->program.blocks) {
+    for (const auto& inst : *block) {
+      if (BufferAccessOf(inst.GetOpcode()) != BufferAccess::Write) continue;
+      const auto& mem = valid->program.memory_info[inst.Flags<MemoryFlags>().index];
+      Check(mem.kind == ResourceKind::IndirectBuffer,
+            "raw store with GPU-computed NUM_RECORDS did not track as IndirectBuffer");
+      ++indirect_stores;
+    }
+  }
+  Check(valid->program.info.uses_dma && !valid->program.has_address_writes &&
+            valid->program.info.buffers.size() == 1u && indirect_stores == 12u,
+        "IndirectBuffer raw stores altered static buffer plan or address-write tracking");
+
+  for (const auto [formatted, typed] : {std::pair{true, false}, std::pair{false, true}}) {
+    auto invalid = make(formatted, typed);
+    CheckFatal([&] { invalid->PlanAndTrack(); }, "not a valid runtime value",
+               "formatted or typed dynamic buffer store unexpectedly succeeded");
+  }
+}
+
+void TestIndirectFormattedMultiComponentReads() {
+  for (const bool typed : {false, true}) {
+    auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    std::array<Value, 4> table_words, selector_words;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      table_words[word] = f.UserData(word);
+      selector_words[word] = f.UserData(4u + word);
+    }
+    const auto table = f.Buffer(table_words);
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto dynamic_selector = f.Emit(ValueOpcode::LoadBufferU32,
+        {f.Buffer(selector_words), lane, Value(0u), Value(0u), Value(true)},
+        f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x100u));
+    const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {dynamic_selector, Value(4u)});
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+          f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = word * 4u,
+                       .component_index = word, .component_count = 4u}, 0x120u));
+    }
+    const auto handle = f.Buffer(words);
+    const auto op = typed ? ValueOpcode::LoadBufferU32x2 : ValueOpcode::LoadBufferU32x4;
+    const uint32_t components = typed ? 2u : 4u;
+    const auto loaded = f.Emit(op, {handle, Value(0u), lane, Value(0u), Value(true)},
+        f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = components, .data_bits = 32u,
+                     .component_count = components, .data_format = 8u, .number_format = 1u,
+                     .typed = typed, .formatted = true, .offen = true}, 0x160u));
+    const auto extract_op = typed ? ValueOpcode::CompositeExtractU32x2
+                                  : ValueOpcode::CompositeExtractU32x4;
+    f.Emit(ValueOpcode::ReferenceU32, {f.Emit(extract_op, {loaded, Value(0u)})});
+    f.PlanAndTrack();
+
+    uint32_t indirect_loads = 0u;
+    for (const auto* block : f.program.blocks) {
+      for (const auto& inst : *block) {
+        if (inst.GetOpcode() != op) continue;
+        const auto& mem = f.program.memory_info[inst.Flags<MemoryFlags>().index];
+        Check(mem.kind == ResourceKind::IndirectBuffer && mem.formatted && mem.typed == typed,
+              "dynamic multi-component formatted load did not track as IndirectBuffer");
+        ++indirect_loads;
+      }
+    }
+    ValidateProgram(f.program, false);
+    Check(indirect_loads == 1u && f.program.info.uses_dma,
+          "dynamic multi-component formatted load failed IR validation or DMA tracking");
+  }
 }
 
 void TestWorkgroupSelectedBufferRecords() {
@@ -8239,6 +8823,205 @@ void TestMalformedMemoryKindsRejected() {
   }
 }
 
+void TestIndexedWaterfallBoundedTableStore() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  const auto make = [](bool indexed) {
+    auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    auto* entry = f.block;
+    auto* header = f.AddBlock();
+    auto* waterfall = f.AddBlock();
+    auto* exit = f.AddBlock();
+    entry->AddBranch(header);
+    entry->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = header};
+    header->AddBranch(waterfall);
+    header->AddBranch(exit);
+    header->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                          .true_block = waterfall, .false_block = exit};
+    waterfall->AddBranch(header);
+    waterfall->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = header};
+    exit->terminator.kind = CFG::TerminatorKind::Return;
+
+    const auto table_addr = f.Address(f.UserData(0), f.UserData(1));
+    std::array<Value, 4> table_v;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      table_v[word] = f.Emit(
+          ValueOpcode::LoadAddressU32, {table_addr, Value(0u), Value(0u), Value(true)},
+          f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = word * 4u,
+                       .component_index = word, .component_count = 4u}, 16u),
+          entry);
+    }
+    const std::array<Value, 4> key_words{f.UserData(2), f.UserData(3),
+                                         f.UserData(4), f.UserData(5)};
+    const auto lane = f.Emit(ValueOpcode::LaneId, {}, 0, entry);
+    const auto guard = f.Emit(ValueOpcode::INotEqual32, {Value(UINT32_MAX), lane}, 0, entry);
+    const auto key_vec = f.Emit(
+        ValueOpcode::LoadBufferU32x3,
+        {f.Buffer(key_words, 24u), lane, Value(0u), Value(0u), guard},
+        f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true,
+                     .data_bits = 32u, .data_dwords = 3u, .component_count = 3u}, 32u),
+        entry);
+    const auto raw_key = f.Emit(ValueOpcode::CompositeExtractU32x3, {key_vec, Value(1u)}, 0, entry);
+    const auto masked = f.Emit(ValueOpcode::BitwiseAnd32, {Value(0x00ffffffu), raw_key}, 0, entry);
+    const auto selected = f.Emit(ValueOpcode::SelectU32, {guard, masked, Value(0u)}, 0, entry);
+
+    auto& phi_exec = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U1));
+    phi_exec.AddPhiOperand(entry, guard);
+    header->condition = Value(&phi_exec);
+
+    f.block = waterfall;
+    const auto lane_key = f.Emit(ValueOpcode::ReadFirstLane, {selected, Value(&phi_exec)});
+    const auto equal = f.Emit(ValueOpcode::IEqual32, {lane_key, selected});
+    const auto iter_guard = f.Emit(ValueOpcode::LogicalAnd, {Value(&phi_exec), equal});
+    const auto byte_offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {lane_key, Value(4u)});
+    const auto table = f.Buffer(table_v, 64u);
+    std::array<Value, 4> desc;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      desc[word] = f.Emit(
+          ValueOpcode::ReadConstBuffer, {table, byte_offset},
+          f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = word * 4u,
+                       .component_index = word, .component_count = 4u}, 68u + word));
+    }
+    const auto dst = f.Buffer(desc, 80u);
+    f.Emit(ValueOpcode::StoreBufferU32,
+           {dst, indexed ? lane : Value(0u), Value(0u), Value(0u), Value(0x1234u), iter_guard},
+           f.AddMemory({.kind = ResourceKind::Buffer, .idxen = indexed, .offen = !indexed}, 84u));
+    const auto mismatch = f.Emit(ValueOpcode::LogicalNot, {equal});
+    const auto remaining = f.Emit(ValueOpcode::LogicalAnd, {Value(&phi_exec), mismatch});
+    phi_exec.AddPhiOperand(waterfall, remaining);
+
+    f.PlanAndTrack();
+    return fixture;
+  };
+
+  auto fixture = make(true);
+  auto plan = ExtractResourcePlan(fixture->program);
+  uint32_t indirect_root = UINT32_MAX;
+  for (uint32_t root = 0; root < plan.info.buffers.size(); ++root) {
+    const auto& source = plan.descriptor_sources[plan.info.buffers[root].source];
+    if (!source.indirect_descriptor) continue;
+    const auto& indirect = *source.indirect_descriptor;
+    Check(indirect.indexed && indirect.table_scalar && !indirect.selector &&
+              indirect.key_count.IsEmpty() && indirect.table_stride == 16u,
+          "indexed waterfall bounded V# store lost table_scalar or stride metadata");
+    indirect_root = root;
+  }
+  Check(indirect_root != UINT32_MAX,
+        "indexed waterfall bounded V# store did not produce an indirect buffer root");
+
+  LinearTestMemory memory;
+  constexpr uint32_t table_offset = 128u;
+  constexpr uint32_t entries = 3u;
+  memory.words[0] = static_cast<uint32_t>(memory.base) + table_offset;
+  memory.words[1] = 16u << 16u;
+  memory.words[2] = entries;
+  memory.words[3] = 0x5204u;
+  for (uint32_t row = 0; row < entries; ++row) {
+    const uint32_t word = table_offset / 4u + row * 4u;
+    memory.words[word] = 0x200000u + row * 0x1000u;
+    memory.words[word + 1u] = 4u << 16u;
+    memory.words[word + 2u] = 8u + row * 4u;
+    memory.words[word + 3u] = 0x5204u;
+  }
+  std::array<uint32_t, 6> user_data{
+      static_cast<uint32_t>(memory.base), 0u,
+      0x300000u, 12u << 16u, 4u, 0x5204u};
+  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
+                     .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "indexed waterfall bounded V# store failed to materialize");
+  const auto& spec_root = specialization.buffers[indirect_root];
+  Check(spec_root.indirect_root == indirect_root &&
+            snapshot.buffers.size() == plan.info.buffers.size() + entries &&
+            snapshot.flattened_srt[spec_root.indirect_mapping_offset] == entries,
+        "indexed waterfall bounded V# store materialized wrong candidate or SRT count");
+  for (uint32_t row = 0; row < entries; ++row) {
+    Check(snapshot.flattened_srt[spec_root.indirect_mapping_offset + 1u + row] == row + 1u &&
+              snapshot.buffers[plan.info.buffers.size() + row].dwords[0] == 0x200000u + row * 0x1000u,
+          "indexed waterfall bounded V# store mapped candidate descriptors incorrectly");
+  }
+
+  CheckFatal([&] { make(false); }, "not a valid runtime value",
+             "unindexed StoreBufferU32 incorrectly used bounded V# table_scalar fallback");
+}
+
+void TestMixedStructTableOffStrideProbes() {
+  namespace Prospero = Libs::Graphics::Prospero;
+  using Libs::Graphics::DstSel;
+  auto fixture = std::make_unique<Fixture>();
+  auto& f = *fixture;
+  std::array<Value, 4> table_words, selector_words;
+  for (uint32_t word = 0; word < 4u; ++word) {
+    table_words[word] = f.UserData(word);
+    selector_words[word] = f.UserData(4u + word);
+  }
+  const auto table = f.Buffer(table_words);
+  const auto lane = f.Emit(ValueOpcode::LaneId);
+  const auto index = f.Emit(ValueOpcode::LoadBufferU32,
+      {f.Buffer(selector_words), lane, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x100u));
+  const auto key = f.Emit(ValueOpcode::ReadLane, {index, Value(0u)});
+  const auto offset = f.Emit(ValueOpcode::IMul32, {key, Value(120u)});
+  std::array<Value, 4> words;
+  for (uint32_t word = 0; word < 4u; ++word) {
+    words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+        f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = 8u + word * 4u,
+                      .component_index = word, .component_count = 4u}, 0x180u));
+  }
+  const auto elem = f.Emit(ValueOpcode::LoadBufferU32x3,
+      {f.Buffer(words), lane, Value(0u), Value(0u), Value(true)},
+      f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 3u, .data_bits = 32u,
+                   .component_count = 3u, .formatted = true, .idxen = true}, 0x200u));
+  const auto scalar_field = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+      f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = 56u,
+                   .component_index = 0u, .component_count = 1u}, 0x1c0u));
+  f.Emit(ValueOpcode::ReferenceU32, {f.Emit(ValueOpcode::CompositeExtractU32x3, {elem, Value(0u)})});
+  f.Emit(ValueOpcode::ReferenceU32, {scalar_field});
+  f.PlanAndTrack();
+  const auto plan = ExtractResourcePlan(f.program);
+
+  LinearTestMemory memory;
+  constexpr uint32_t table_offset = 256u;
+  memory.fail_address = memory.base + 0x2000u;
+  const std::array valid_desc{0x100000u, 12u << 16u, 4u,
+      (uint32_t(Prospero::BufferFormat::k32_32_32Float) << 12u) | DstSel(4, 5, 6, 1)};
+  std::copy(valid_desc.begin(), valid_desc.end(), memory.words.begin() + (table_offset + 8u) / 4u);
+  // Off-stride scalar/matrix payload bytes inside [0..120) matching mixed material structs.
+  constexpr std::array off_stride_floats{2u, 0u, 0x3f7328a8u, 0x3ea01f07u};
+  std::copy(off_stride_floats.begin(), off_stride_floats.end(),
+            memory.words.begin() + (table_offset + 0x30u) / 4u);
+  constexpr std::array off_stride_bad_fmt{0x3f800000u, 0u, 0x3f800000u, (63u << 12u) | DstSel(4, 5, 6, 1)};
+  std::copy(off_stride_bad_fmt.begin(), off_stride_bad_fmt.end(),
+            memory.words.begin() + (table_offset + 0x40u) / 4u);
+
+  std::array<uint32_t, 8> user_data{uint32_t(memory.base) + table_offset, 120u << 16u, 1u, 0x5204u,
+      uint32_t(memory.fail_address), 4u << 16u, 16u, 0x5204u};
+  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
+      .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "mixed struct table failed on off-stride scalar/matrix probe");
+  const auto root = std::ranges::find_if(plan.info.buffers, [&](const auto& buffer) {
+    return plan.descriptor_sources[buffer.source].indirect_descriptor.has_value();
+  });
+  Check(root != plan.info.buffers.end(), "mixed struct table lost its indirect buffer root");
+  const auto mapping = specialization.buffers[root - plan.info.buffers.begin()].indirect_mapping_offset;
+  Check(mapping < snapshot.flattened_srt.size() &&
+            snapshot.flattened_srt[mapping] >= 1u &&
+            snapshot.flattened_srt[mapping + 1u] == 1u &&
+            snapshot.buffers[plan.info.buffers.size()].dwords[0] == 0x100000u,
+        "mixed struct table materialized wrong on-stride descriptor");
+
+  // On-stride slot must still reject malformed descriptors strictly.
+  constexpr std::array poison{0x012b6890u, 0x501502f9u, 0x493ba30eu, 0x3ea2f352u};
+  std::copy(poison.begin(), poison.end(), memory.words.begin() + (table_offset + 8u) / 4u);
+  Check(!MaterializeResources(plan, runtime, snapshot, specialization),
+        "mixed struct table accepted malformed on-stride descriptor");
+}
+
 } // namespace
 
 int main() {
@@ -8256,6 +9039,7 @@ int main() {
     Run("runtime unsigned min", TestRuntimeUnsignedMinDescriptor);
     Run("images and samplers", TestImagesSamplersAndAliases);
     Run("SampleAdjust sampler scratch", TestSampleAdjustSamplerScratch);
+    Run("SampleAdjust table sampler", TestSampleAdjustTableSampler);
     Run("FMASK load specialization", TestFmaskLoadSpecialization);
     Run("gather LOD sampler validation", TestGatherLodSamplerValidation);
     Run("dynamic storage mips", TestDynamicStorageMipTracking);
@@ -8280,14 +9064,21 @@ int main() {
     Run("SRT runtime", TestSrtFlatteningAndRuntimeMemoization);
     Run("dynamic SRT", TestDynamicSrtReadRemainsExplicit);
     Run("writable descriptor phi", TestWritableDescriptorPhi);
+    Run("SRT-conditioned writable descriptor phi", TestSrtConditionWritableDescriptorPhi);
     Run("bounded formatted buffer store", TestBoundedFormattedBufferStore);
     Run("bounded buffer records", [] {
       for (const uint32_t components : {0u, 2u, 3u, 4u}) TestBoundedBufferRecords(components);
       TestGuardedWaterfallBufferRecords();
     });
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
+    Run("unbounded buffer descriptor heap", TestUnboundedBufferDescriptorHeap);
+    Run("indirect formatted OOB_SELECT=3 reads", TestIndirectFormattedRawBoundsRead);
+    Run("indirect buffer raw stores", TestIndirectBufferStores);
+    Run("indirect formatted multi-component reads", TestIndirectFormattedMultiComponentReads);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
+    Run("indexed waterfall bounded table store", TestIndexedWaterfallBoundedTableStore);
+    Run("mixed struct table off-stride probes", TestMixedStructTableOffStrideProbes);
     Run("finite buffer selection", TestFiniteBufferSelection);
     Run("packed scalar buffer selection", TestPackedScalarBufferSelection);
     Run("conditional sampler phi", TestConditionalSamplerPhi);

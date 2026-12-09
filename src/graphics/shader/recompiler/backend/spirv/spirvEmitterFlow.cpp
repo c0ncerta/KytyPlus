@@ -162,6 +162,63 @@ uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& fl
 	return result;
 }
 
+uint32_t LoadF32InputComponent(EmitterState& state, uint32_t variable_id, uint32_t chan) {
+	const auto vector    = state.builder.AllocateId();
+	const auto component = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeF32Vector(state, 4), vector, variable_id);
+	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, vector,
+	                          chan & 3u);
+	return component;
+}
+
+uint32_t LoadPerVertexInputF32(EmitterState& state, uint32_t variable_id, uint32_t vertex,
+                               uint32_t chan) {
+	const auto pointer = state.builder.AllocateId();
+	const auto value   = state.builder.AllocateId();
+	state.builder.AddFunction(
+	    spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeF32(state)), pointer,
+	    variable_id, ConstantU32(state, vertex), ConstantU32(state, chan & 3u));
+	state.builder.AddFunction(spv::OpLoad, TypeF32(state), value, pointer);
+	return value;
+}
+
+template <typename VertexFn>
+uint32_t InterpolatePerVertexF32(EmitterState& state, VertexFn&& vertex_f32) {
+	const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
+	                                  ? IR::StageInputKind::BaryCoordNoPerspective
+	                                  : IR::StageInputKind::BaryCoordSmooth;
+	const auto barycentric = InputVariableForKind(state, barycentric_kind);
+	uint32_t   sum         = 0;
+	for (uint32_t vertex = 0; vertex < 3u; vertex++) {
+		const auto pointer = state.builder.AllocateId();
+		const auto weight  = state.builder.AllocateId();
+		const auto product = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain,
+		                          TypePointer(state, spv::StorageClassInput, TypeF32(state)),
+		                          pointer, barycentric, ConstantU32(state, vertex));
+		state.builder.AddFunction(spv::OpLoad, TypeF32(state), weight, pointer);
+		state.builder.AddFunction(spv::OpFMul, TypeF32(state), product, vertex_f32(vertex), weight);
+		if (vertex == 0u) {
+			sum = product;
+		} else {
+			const auto next = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpFAdd, TypeF32(state), next, sum, product);
+			sum = next;
+		}
+	}
+	return sum;
+}
+
+uint32_t UnpackHalf2x16Component(EmitterState& state, uint32_t bits_u32, uint32_t half) {
+	const auto unpacked = state.builder.AllocateId();
+	const auto scalar   = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 2), unpacked, GlslStd450(state),
+	                          GLSLstd450UnpackHalf2x16, bits_u32);
+	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), scalar, unpacked,
+	                          half & 1u);
+	return scalar;
+}
+
 uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
 	const auto* input = InputBindingForParameter(state, attr);
 	if (input == nullptr || input->variable_id == 0) {
@@ -170,58 +227,58 @@ uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
 	if (state.program.stage == ShaderType::Vertex || state.program.stage == ShaderType::Local) {
 		return EmitVertexParameterComponentU32(state, *input, chan & 3u);
 	}
-	const auto load_per_vertex = [&](uint32_t vertex) {
-		const auto pointer = state.builder.AllocateId();
-		const auto value   = state.builder.AllocateId();
-		state.builder.AddFunction(
-		    spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeF32(state)), pointer,
-		    input->variable_id, ConstantU32(state, vertex), ConstantU32(state, chan & 3u));
-		state.builder.AddFunction(spv::OpLoad, TypeF32(state), value, pointer);
-		return value;
-	};
-	if (input->per_vertex) {
-		if (PixelParameterIsFlat(state, attr)) {
-			const auto value = load_per_vertex(
-			    state.input_info.pixel->parameter_mode == ShaderPixelParameterMode::LastVertex ? 2u : 0u);
-			const auto bits  = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
-			return bits;
-		}
-		const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
-		                                  ? IR::StageInputKind::BaryCoordNoPerspective
-		                                  : IR::StageInputKind::BaryCoordSmooth;
-		const auto barycentric      = InputVariableForKind(state, barycentric_kind);
-		uint32_t   sum              = 0;
-		for (uint32_t vertex = 0; vertex < 3u; vertex++) {
-			const auto pointer = state.builder.AllocateId();
-			const auto weight  = state.builder.AllocateId();
-			const auto product = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpAccessChain,
-			                          TypePointer(state, spv::StorageClassInput, TypeF32(state)),
-			                          pointer, barycentric, ConstantU32(state, vertex));
-			state.builder.AddFunction(spv::OpLoad, TypeF32(state), weight, pointer);
-			state.builder.AddFunction(spv::OpFMul, TypeF32(state), product, load_per_vertex(vertex),
-			                          weight);
-			if (vertex == 0u) {
-				sum = product;
-			} else {
-				const auto next = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpFAdd, TypeF32(state), next, sum, product);
-				sum = next;
-			}
-		}
+	if (input->per_vertex && !state.split_per_vertex_inputs) {
+		const auto load_vertex = [&](uint32_t vertex) {
+			return LoadPerVertexInputF32(state, input->variable_id, vertex, chan);
+		};
+		const auto selected = PixelParameterIsFlat(state, attr)
+		                          ? load_vertex(state.input_info.pixel->parameter_mode ==
+		                                                ShaderPixelParameterMode::LastVertex
+		                                            ? 2u
+		                                            : 0u)
+		                          : InterpolatePerVertexF32(state, load_vertex);
 		const auto bits = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, sum);
+		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, selected);
 		return bits;
 	}
-	const auto vector    = state.builder.AllocateId();
-	const auto component = state.builder.AllocateId();
+	const auto var =
+	    (input->per_vertex && PixelParameterIsFlat(state, attr) && input->flat_variable_id != 0)
+	        ? input->flat_variable_id
+	        : input->variable_id;
+	const auto component = LoadF32InputComponent(state, var, chan);
 	const auto bits      = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, TypeF32Vector(state, 4), vector, input->variable_id);
-	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, vector,
-	                          chan & 3u);
 	state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, component);
 	return bits;
+}
+
+uint32_t EmitAttributeHalf(EmitterState& state, uint32_t attr, uint32_t chan, uint32_t half) {
+	const auto* input = InputBindingForParameter(state, attr);
+	if (input == nullptr || input->variable_id == 0) {
+		return ConstantF32Value(state, 0.0f);
+	}
+	const bool flat = PixelParameterIsFlat(state, attr);
+	if (!flat && state.split_per_vertex_inputs) {
+		const uint32_t var =
+		    (half & 1u) != 0u ? input->f16_hi_variable_id : input->f16_lo_variable_id;
+		if (var != 0) {
+			return LoadF32InputComponent(state, var, chan);
+		}
+	}
+	if (input->per_vertex && !state.split_per_vertex_inputs) {
+		const auto unpack_vertex = [&](uint32_t vertex) {
+			const auto raw  = LoadPerVertexInputF32(state, input->variable_id, vertex, chan);
+			const auto bits = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, raw);
+			return UnpackHalf2x16Component(state, bits, half);
+		};
+		if (flat) {
+			return unpack_vertex(
+			    state.input_info.pixel->parameter_mode == ShaderPixelParameterMode::LastVertex ? 2u
+			                                                                                 : 0u);
+		}
+		return InterpolatePerVertexF32(state, unpack_vertex);
+	}
+	return UnpackHalf2x16Component(state, EmitAttribute(state, attr, chan), half);
 }
 
 uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32_t chan,
@@ -230,6 +287,73 @@ uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32
 	const auto* input = InputBindingForParameter(state, attr);
 	if (!input->per_vertex) {
 		return EmitAttribute(ctx.state, attr, chan);
+	}
+	if (state.split_per_vertex_inputs) {
+		const auto p0_var =
+		    input->flat_variable_id != 0 ? input->flat_variable_id : input->variable_id;
+		const auto p0     = LoadF32InputComponent(state, p0_var, chan);
+		uint32_t   result = p0;
+		if (mode < 2u) {
+			const auto bary_kind = state.input_info.pixel->ps_no_perspective
+			                           ? IR::StageInputKind::BaryCoordNoPerspective
+			                           : IR::StageInputKind::BaryCoordSmooth;
+			const auto bary = InputVariableForKind(state, bary_kind);
+			if (bary == 0) {
+				result = PixelParameterIsCustom(state, attr) ? p0 : ConstantF32Value(state, 0.0f);
+			} else {
+				const auto smooth =
+				    EmitBitcastU32ToF32(state, EmitAttribute(state, attr, chan));
+				const auto load_bary = [&](uint32_t comp) {
+					const auto ptr = state.builder.AllocateId();
+					const auto val = state.builder.AllocateId();
+					state.builder.AddFunction(
+					    spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeF32(state)),
+					    ptr, bary, ConstantU32(state, comp));
+					state.builder.AddFunction(spv::OpLoad, TypeF32(state), val, ptr);
+					return val;
+				};
+				const auto deriv = [&](spv::Op op, uint32_t src) {
+					const auto res = state.builder.AllocateId();
+					state.builder.AddFunction(op, TypeF32(state), res, src);
+					return res;
+				};
+				const auto bin_f32 = [&](spv::Op op, uint32_t a, uint32_t b) {
+					const auto res = state.builder.AllocateId();
+					state.builder.AddFunction(op, TypeF32(state), res, a, b);
+					return res;
+				};
+				const auto b1     = load_bary(1u);
+				const auto b2     = load_bary(2u);
+				const auto dfdx   = deriv(spv::OpDPdx, smooth);
+				const auto dfdy   = deriv(spv::OpDPdy, smooth);
+				const auto db1x   = deriv(spv::OpDPdx, b1);
+				const auto db1y   = deriv(spv::OpDPdy, b1);
+				const auto db2x   = deriv(spv::OpDPdx, b2);
+				const auto db2y   = deriv(spv::OpDPdy, b2);
+				const auto det    = bin_f32(spv::OpFSub, bin_f32(spv::OpFMul, db1x, db2y),
+				                            bin_f32(spv::OpFMul, db1y, db2x));
+				const auto valid  = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpFOrdGreaterThan, TypeBool(state), valid,
+				                          EmitFAbsValue(state, det), ConstantF32Value(state, 1e-12f));
+				const auto safe_det = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpSelect, TypeF32(state), safe_det, valid, det,
+				                          ConstantF32Value(state, 1.0f));
+				const auto numer = mode == 0u
+				                       ? bin_f32(spv::OpFSub, bin_f32(spv::OpFMul, dfdx, db2y),
+				                                 bin_f32(spv::OpFMul, dfdy, db2x))
+				                       : bin_f32(spv::OpFSub, bin_f32(spv::OpFMul, dfdy, db1x),
+				                                 bin_f32(spv::OpFMul, dfdx, db1y));
+				const auto raw_delta = bin_f32(spv::OpFDiv, numer, safe_det);
+				const auto delta     = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpSelect, TypeF32(state), delta, valid, raw_delta,
+				                          ConstantF32Value(state, 0.0f));
+				result = PixelParameterIsCustom(state, attr) ? bin_f32(spv::OpFAdd, p0, delta)
+				                                             : delta;
+			}
+		}
+		const auto bits = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, result);
+		return bits;
 	}
 	const auto load_vertex = [&](uint32_t vertex) {
 		const auto pointer = state.builder.AllocateId();
@@ -272,12 +396,24 @@ uint32_t ExportRawComponent(ValueEmitContext& ctx, uint32_t vector, uint32_t com
 	return value;
 }
 
+uint32_t MrtOutputVectorType(EmitterState& state, MrtScalarKind kind) {
+	switch (kind) {
+		case MrtScalarKind::Uint: return TypeU32Vector(state, 4);
+		case MrtScalarKind::Sint: return TypeI32Vector(state, 4);
+		case MrtScalarKind::Float:
+		default: return TypeF32Vector(state, 4);
+	}
+}
+
 uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo& exp,
-                      bool uint_output) {
-	auto& state = ctx.state;
-	if (exp.compr && !uint_output) {
+                      MrtScalarKind scalar_kind) {
+	auto&       state     = ctx.state;
+	const auto  mode      = MrtOutputMode(state, exp);
+	const bool  int_mode  = (mode == 7u || mode == 8u);
+	const bool  int_out   = (scalar_kind != MrtScalarKind::Float);
+	if (exp.compr && !int_mode) {
 		auto unpack = GLSLstd450UnpackHalf2x16;
-		switch (MrtOutputMode(state, exp)) {
+		switch (mode) {
 			case 5: unpack = GLSLstd450UnpackUnorm2x16; break;
 			case 6: unpack = GLSLstd450UnpackSnorm2x16; break;
 			default: break;
@@ -305,14 +441,54 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 		const auto vector = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4), vector,
 		                          f32[0], f32[1], f32[2], f32[3]);
-		return vector;
+		if (scalar_kind == MrtScalarKind::Float) {
+			return vector;
+		}
+		const auto cast = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpBitcast, MrtOutputVectorType(state, scalar_kind), cast,
+		                          vector);
+		return cast;
 	}
 	if (exp.compr || exp.en != 0xfu) {
+		if (exp.compr && mode == 8u) {
+			const int32_t one_i32 = int_out ? 1 : static_cast<int32_t>(0x3f800000u);
+			uint32_t      s32[4]  = {ConstantI32(state, 0), ConstantI32(state, 0),
+			                         ConstantI32(state, 0), ConstantI32(state, one_i32)};
+			for (uint32_t pair = 0; pair < 2u; pair++) {
+				if ((exp.en & (3u << (pair * 2u))) == 0u) {
+					continue;
+				}
+				const auto packed     = ExportRawComponent(ctx, data, pair);
+				const auto packed_i32 = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpBitcast, TypeI32(state), packed_i32, packed);
+				for (uint32_t lane = 0; lane < 2u; lane++) {
+					const auto component = pair * 2u + lane;
+					if (((exp.en >> component) & 1u) == 0u) {
+						continue;
+					}
+					s32[component] = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpBitFieldSExtract, TypeI32(state),
+					                          s32[component], packed_i32,
+					                          ConstantU32(state, lane * 16u),
+					                          ConstantU32(state, 16));
+				}
+			}
+			const auto ivec = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 4), ivec,
+			                          s32[0], s32[1], s32[2], s32[3]);
+			if (scalar_kind == MrtScalarKind::Sint) {
+				return ivec;
+			}
+			const auto cast = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpBitcast, MrtOutputVectorType(state, scalar_kind),
+			                          cast, ivec);
+			return cast;
+		}
 		uint32_t raw[4] = {
 		    ConstantU32(state, 0),
 		    ConstantU32(state, 0),
 		    ConstantU32(state, 0),
-		    ConstantU32(state, uint_output ? 1u : 0x3f800000u),
+		    ConstantU32(state, int_out ? 1u : 0x3f800000u),
 		};
 		if (exp.compr) {
 			for (uint32_t pair = 0; pair < 2u; pair++) {
@@ -342,11 +518,12 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 		state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), data,
 		                          raw[0], raw[1], raw[2], raw[3]);
 	}
-	if (uint_output) {
+	if (scalar_kind == MrtScalarKind::Uint) {
 		return data;
 	}
 	const auto vector = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpBitcast, TypeF32Vector(state, 4), vector, data);
+	state.builder.AddFunction(spv::OpBitcast, MrtOutputVectorType(state, scalar_kind), vector,
+	                          data);
 	return vector;
 }
 
@@ -523,11 +700,13 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		if (state.program.stage != ShaderType::Mesh && variable == 0) {
 			return;
 		}
-		const bool uint_output = MrtOutputMode(state, exp) == 7u;
-		const auto vector_type = uint_output ? TypeU32Vector(state, 4) : TypeF32Vector(state, 4);
-		auto       value       = ExportVector(ctx, data, exp, uint_output);
+		const auto scalar_kind = exp.kind == IR::ExportTargetKind::Mrt
+		                             ? MrtOutputScalarKind(state, exp.index)
+		                             : MrtScalarKind::Float;
+		const auto vector_type = MrtOutputVectorType(state, scalar_kind);
+		auto       value       = ExportVector(ctx, data, exp, scalar_kind);
 		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
-		    exp.index == 0 && !uint_output &&
+		    exp.index == 0 && scalar_kind == MrtScalarKind::Float &&
 		    state.input_info.pixel->alpha_blend_source != ShaderAlphaBlendSource::None) {
 			// Broadcast logical alpha before swizzling the primary output.
 			const auto blend_output =
@@ -579,7 +758,9 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				const auto info = Format::GetFormatInfo(Prospero::BufferFormat::k11_11_10UNorm);
 				const auto rounding = (state.input_info.pixel->target_round_mode & (1u << exp.index)) != 0
 				                          ? UnormRounding::Truncate : UnormRounding::HalfUp;
-				const auto raw = Unary(state, spv::OpBitcast, TypeU32Vector(state, 4), value);
+				const auto raw = (scalar_kind == MrtScalarKind::Uint)
+				                     ? value
+				                     : Unary(state, spv::OpBitcast, TypeU32Vector(state, 4), value);
 				auto packed = ConstantU32(state, 0);
 				for (uint32_t component = 0; component < info.component_count; component++) {
 					const auto encoded = EncodePackedColorComponent(
@@ -851,6 +1032,10 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 uint32_t EmitGetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitAttribute(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32());
+}
+
+uint32_t EmitGetAttributeHalf(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitAttributeHalf(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32(), inst.Arg(2).U32());
 }
 
 uint32_t EmitGetInterpolationParameter(ValueEmitContext& ctx, const IR::Inst& inst) {

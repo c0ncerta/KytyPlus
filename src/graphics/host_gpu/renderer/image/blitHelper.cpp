@@ -7,6 +7,11 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#if defined(__APPLE__)
+#include "graphics/metal/metalFormat.h"
+#include "graphics/metal/metalHandles.h"
+#include "graphics/metal/metalRuntime.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -15,6 +20,19 @@ namespace Libs::Graphics {
 
 BlitHelper::BlitHelper(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_graphics(graphics), m_scheduler(scheduler) {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		MetalAbiOptions vs_opts {};
+		vs_opts.use_argument_buffers = false;
+		vs_opts.flip_vert_y          = true;
+		MetalAbiOptions fs_opts {};
+		fs_opts.use_argument_buffers = false;
+		m_metal_vs = TranslateSpirvToMslWithAbi(GPU_BLIT_FS_TRIANGLE_SPV, vs_opts);
+		m_metal_fs = TranslateSpirvToMslWithAbi(GPU_BLIT_COLOR_TO_MS_DEPTH_SPV, fs_opts);
+		EXIT_IF(!m_metal_vs.ok || !m_metal_fs.ok);
+		return;
+	}
+#endif
 	vk::DescriptorSetLayoutBinding texture_binding {};
 	texture_binding.binding         = 0;
 	texture_binding.descriptorType  = vk::DescriptorType::eSampledImage;
@@ -41,6 +59,11 @@ BlitHelper::BlitHelper(GraphicContext& graphics, CommandScheduler& scheduler)
 }
 
 BlitHelper::~BlitHelper() {
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		return;
+	}
+#endif
 	for (const auto& pipeline: m_pipelines) {
 		m_graphics.device.destroyPipeline(pipeline.handle, nullptr);
 	}
@@ -120,6 +143,29 @@ vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
 	return pipeline;
 }
 
+#if defined(__APPLE__)
+const MetalRenderPipeline& BlitHelper::GetMetalPipeline(PipelineKey key) {
+	const auto cached = std::ranges::find(m_metal_pipelines, key, &MetalPipeline::key);
+	if (cached != m_metal_pipelines.end()) {
+		return *cached->handle;
+	}
+	EXIT_IF(key.format == vk::Format::eUndefined);
+	MetalRenderPipelineDesc desc {};
+	desc.color_count  = 0;
+	desc.depth_format = MetalPixelFormatFromVk(key.format, vk::ImageAspectFlagBits::eDepth);
+	desc.sample_count = key.samples;
+	desc.label        = "BlitHelperColorToMsDepth";
+	std::string err;
+	auto pso = MetalRenderPipeline::Compile(m_graphics.metal_device, m_metal_vs, &m_metal_fs, desc,
+	                                        &err);
+	if (pso == nullptr) {
+		EXIT("Metal BlitHelper pipeline compile failed: %s\n", err.c_str());
+	}
+	m_metal_pipelines.push_back({key, std::move(pso)});
+	return *m_metal_pipelines.back().handle;
+}
+#endif
+
 void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	const auto& source_info      = source.info;
 	const auto& destination_info = destination.info;
@@ -147,6 +193,47 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	destination_view_info.aspect = vk::ImageAspectFlagBits::eDepth;
 	destination_view_info.usage  = vk::ImageUsageFlagBits::eDepthStencilAttachment;
 	const auto destination_view  = destination.FindView(destination_view_info);
+
+#if defined(__APPLE__)
+	if (m_graphics.use_metal) {
+		auto* session = m_scheduler.Current().MetalSession();
+		auto* src_tex = ToMetalTextureView(source_view);
+		auto* dst_tex = ToMetalTextureView(destination_view);
+		EXIT_IF(session == nullptr || src_tex == nullptr || dst_tex == nullptr);
+		source.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead,
+		               {}, nullptr);
+		destination.Transit(ColorToMsDepthLayout, vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+		                    {}, nullptr);
+
+		MetalRenderPassDesc rp {};
+		rp.depth_stencil.texture_view = dst_tex->NativeHandle();
+		rp.depth_stencil.has_depth    = true;
+		rp.depth_stencil.clear_depth  = true;
+		rp.depth_stencil.depth_clear  = 0.0;
+		rp.depth_stencil.has_stencil  = false;
+		rp.width                      = destination_info.extent.width;
+		rp.height                     = destination_info.extent.height;
+		rp.layers                     = 1;
+		session->BeginRenderPass(rp);
+		session->SetRenderPipeline(
+		    GetMetalPipeline({destination_info.samples, destination_info.pixel_format}));
+		MetalDepthStencilDesc ds {};
+		ds.depth_test_enable  = true;
+		ds.depth_write_enable = true;
+		ds.depth_compare      = 7; // MTLCompareFunctionAlways
+		session->SetDepthStencilState(m_graphics.metal_device, ds);
+		session->SetViewport(0.0, 0.0, static_cast<double>(destination_info.extent.width),
+		                     static_cast<double>(destination_info.extent.height), 0.0, 1.0);
+		session->SetScissor(0, 0, destination_info.extent.width, destination_info.extent.height);
+		const uint32_t tex_slot =
+		    m_metal_fs.bindings.empty() ? 0u : m_metal_fs.bindings[0].msl_index;
+		session->SetFragmentTexture(src_tex->NativeHandle(), tex_slot);
+		session->DrawPrimitives(3 /*MTLPrimitiveTypeTriangle*/, 0, 3, 1, 0);
+		session->EndRenderPass();
+		m_scheduler.GetDynamicState().Invalidate();
+		return;
+	}
+#endif
 
 	auto& command_buffer = m_scheduler.Current();
 	auto  command        = command_buffer.Handle();
